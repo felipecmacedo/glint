@@ -1,0 +1,271 @@
+//! User settings, kept in the registry, and starting with Windows.
+
+use crate::{canvas::*, layout::{LAYOUTS, LOCK_STYLES}};
+use std::ops::RangeInclusive;
+use windows::{
+    Win32::{Foundation::*, Graphics::Gdi::LOGFONTW, System::Registry::*},
+    core::*,
+};
+
+const KEY: PCWSTR = w!("Software\\MonitorVolume");
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+/// Where Task Manager records the startup apps that the user turned off.
+const APPROVED: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
+const RUN_NAME: PCWSTR = w!("MonitorVolume");
+
+/// The display of one lock key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lock {
+    pub enabled: bool,
+    /// Index in `LOCK_STYLES`.
+    pub style: usize,
+    /// On, background and text.
+    pub colors: [COLORREF; 3],
+}
+
+const LOCK_VALUES: [PCWSTR; 4] = [w!("CapsLock"), w!("NumLock"), w!("ScrollLock"), w!("FnLock")];
+const FN_ON: PCWSTR = w!("FnOn");
+
+/// The times that the user can choose, in milliseconds.
+pub const DISPLAY_MS: RangeInclusive<u32> = 200..=10000;
+pub const LIQUID_MS: RangeInclusive<u32> = 0..=10000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Config {
+    /// How long the display stays on screen.
+    pub display_ms: u32,
+    /// How long the icon of a lock key takes to fill or to empty.
+    pub liquid_ms: u32,
+    /// Leaves the volume to the display of Windows.
+    pub native_volume: bool,
+    pub locks: [Lock; 4],
+    /// Whether the lock keys take the colors of the volume instead of their own.
+    pub same_colors: bool,
+    /// What the keyboard sends for Fn Lock, or 0 if unknown. See `locks::unknown_key`.
+    pub fn_key: u32,
+    pub layout: usize,
+    /// Whether the level takes the accent color of Windows instead of its two colors below.
+    pub accent: bool,
+    /// Level start, level end, background and text, as the user chose them.
+    pub colors: [COLORREF; 4],
+    pub font: LOGFONTW,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let mut font = LOGFONTW { lfHeight: -20, lfWeight: 300, ..Default::default() };
+        for (to, from) in font.lfFaceName.iter_mut().zip("Bahnschrift Light".encode_utf16()) {
+            *to = from;
+        }
+        let colors = [0xC7E8FF, 0x3D6BFF, 0x120F0E, 0xFFFFFF].map(COLORREF);
+        let lock = Lock { enabled: true, style: 2, colors: [colors[1], colors[2], colors[3]] };
+        // Fn Lock starts to work once its key is known.
+        let locks = [lock, lock, lock, Lock { enabled: false, ..lock }];
+        Config {
+            display_ms: 1500, liquid_ms: 800, native_volume: false, locks, same_colors: false, fn_key: 0, layout: 0,
+            accent: false, colors, font,
+        }
+    }
+}
+
+impl Config {
+    pub fn load() -> Self {
+        Self::load_from(KEY)
+    }
+
+    /// The colors to draw with. It asks Windows each time, so a new accent color shows up at once.
+    pub fn shown_colors(&self) -> [COLORREF; 4] {
+        let accent = read::<u32>(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor"), RRF_RT_REG_DWORD);
+        match accent {
+            Some(accent) if self.accent => with_accent(self.colors, COLORREF(accent & 0xFFFFFF)),
+            _ => self.colors,
+        }
+    }
+
+    /// A lock key with the colors to draw it with.
+    pub fn shown_lock(&self, index: usize) -> Lock {
+        let mut lock = self.locks[index];
+        if self.same_colors {
+            let [_, on, background, text] = self.shown_colors();
+            lock.colors = [on, background, text];
+        }
+        lock
+    }
+
+    /// Each color that the user can edit: those of the volume, and then those of each lock key.
+    pub fn color(&mut self, index: usize) -> &mut COLORREF {
+        match index.checked_sub(self.colors.len()) {
+            None => &mut self.colors[index],
+            Some(index) => &mut self.locks[index / 3].colors[index % 3],
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.save_to(KEY)
+    }
+
+    /// Any value that is missing or invalid falls back to its default.
+    fn load_from(key: PCWSTR) -> Self {
+        let mut config = Config::default();
+        if let Some(layout) = read::<u32>(key, w!("Layout"), RRF_RT_REG_DWORD)
+            && (layout as usize) < LAYOUTS.len()
+        {
+            config.layout = layout as usize;
+        }
+        config.accent = read::<u32>(key, w!("Accent"), RRF_RT_REG_DWORD) == Some(1);
+        if let Some(colors) = read::<[u32; 4]>(key, w!("Colors"), RRF_RT_REG_BINARY) {
+            config.colors = colors.map(|c| COLORREF(c & 0xFFFFFF));
+        }
+        if let Some(font) = read::<LOGFONTW>(key, w!("Font"), RRF_RT_REG_BINARY) {
+            config.font = font;
+            config.font.lfFaceName[31] = 0;
+        }
+        config.native_volume = read::<u32>(key, w!("NativeVolume"), RRF_RT_REG_DWORD) == Some(1);
+        config.same_colors = read::<u32>(key, w!("SameColors"), RRF_RT_REG_DWORD) == Some(1);
+        for (time, name, range) in [
+            (&mut config.display_ms, w!("DisplayMs"), DISPLAY_MS),
+            (&mut config.liquid_ms, w!("LiquidMs"), LIQUID_MS),
+        ] {
+            *time = read(key, name, RRF_RT_REG_DWORD).filter(|ms| range.contains(ms)).unwrap_or(*time);
+        }
+        config.fn_key = read(key, w!("FnKey"), RRF_RT_REG_DWORD).unwrap_or(0);
+        for (lock, name) in config.locks.iter_mut().zip(LOCK_VALUES) {
+            if let Some([enabled, style, colors @ ..]) = read::<[u32; 5]>(key, name, RRF_RT_REG_BINARY)
+                && (style as usize) < LOCK_STYLES.len()
+            {
+                let colors = colors.map(|c| COLORREF(c & 0xFFFFFF));
+                *lock = Lock { enabled: enabled == 1, style: style as usize, colors };
+            }
+        }
+        config
+    }
+
+    fn save_to(&self, key: PCWSTR) -> Result<()> {
+        write(key, w!("Layout"), REG_DWORD, &(self.layout as u32))?;
+        write(key, w!("Accent"), REG_DWORD, &(self.accent as u32))?;
+        write(key, w!("Colors"), REG_BINARY, &self.colors)?;
+        write(key, w!("Font"), REG_BINARY, &self.font)?;
+        write(key, w!("NativeVolume"), REG_DWORD, &(self.native_volume as u32))?;
+        write(key, w!("SameColors"), REG_DWORD, &(self.same_colors as u32))?;
+        write(key, w!("FnKey"), REG_DWORD, &self.fn_key)?;
+        write(key, w!("DisplayMs"), REG_DWORD, &self.display_ms)?;
+        write(key, w!("LiquidMs"), REG_DWORD, &self.liquid_ms)?;
+        for (lock, name) in self.locks.iter().zip(LOCK_VALUES) {
+            let [on, background, text] = lock.colors.map(|c| c.0);
+            write(key, name, REG_BINARY, &[lock.enabled as u32, lock.style as u32, on, background, text])?;
+        }
+        Ok(())
+    }
+}
+
+/// Keyboards do not tell whether Fn Lock is on, so it is kept from one start to the next.
+pub fn fn_lock() -> bool {
+    read::<u32>(KEY, FN_ON, RRF_RT_REG_DWORD) == Some(1)
+}
+
+pub fn set_fn_lock(on: bool) -> Result<()> {
+    write(KEY, FN_ON, REG_DWORD, &(on as u32))
+}
+
+/// The level goes from a light tint of the accent color to the color itself.
+fn with_accent([_, _, background, text]: [COLORREF; 4], accent: COLORREF) -> [COLORREF; 4] {
+    [colorref(mix_rgb(rgb(accent), [1.0; 3], 0.7)), accent, background, text]
+}
+
+/// Reads a value only if it has exactly the size of `T`: plain integers, for which any bytes are valid.
+fn read<T: Copy + Default>(key: PCWSTR, name: PCWSTR, kind: REG_ROUTINE_FLAGS) -> Option<T> {
+    let mut value = T::default();
+    let mut size = size_of::<T>() as u32;
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key, name, kind, None, Some(&mut value as *mut T as _), Some(&mut size))
+    };
+    (status == ERROR_SUCCESS && size as usize == size_of::<T>()).then_some(value)
+}
+
+fn write<T: ?Sized>(key: PCWSTR, name: PCWSTR, kind: REG_VALUE_TYPE, value: &T) -> Result<()> {
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER, key, name, kind.0, Some(value as *const T as _), size_of_val(value) as u32,
+        )
+        .ok()
+    }
+}
+
+fn startup_command() -> Result<HSTRING> {
+    let path = std::env::current_exe().map_err(|_| Error::from(E_FAIL))?;
+    Ok(HSTRING::from(format!("\"{}\"", path.display())))
+}
+
+pub fn starts_with_windows() -> bool {
+    let mut value = [0u16; 1024];
+    let mut size = size_of_val(&value) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER, RUN, RUN_NAME, RRF_RT_REG_SZ, None,
+            Some(value.as_mut_ptr() as _), Some(&mut size),
+        )
+    };
+    let length = value.iter().position(|&c| c == 0).unwrap_or(0);
+    let turned_off = read::<[u8; 12]>(APPROVED, RUN_NAME, RRF_RT_REG_BINARY).is_some_and(|v| v[0] & 1 == 1);
+    status == ERROR_SUCCESS && !turned_off && startup_command().is_ok_and(|c| *c == value[..length])
+}
+
+pub fn set_starts_with_windows(on: bool) -> Result<()> {
+    if on {
+        let command = startup_command()?;
+        let text: Vec<u16> = command.iter().copied().chain([0]).collect();
+        write(RUN, RUN_NAME, REG_SZ, text.as_slice())?;
+        // Undo an earlier "disable" from Task Manager, or Windows would ignore the entry.
+        delete(APPROVED, RUN_NAME)
+    } else {
+        delete(RUN, RUN_NAME)
+    }
+}
+
+fn delete(key: PCWSTR, name: PCWSTR) -> Result<()> {
+    match unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name) } {
+        ERROR_FILE_NOT_FOUND => Ok(()),
+        status => status.ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accent_replaces_only_the_level_colors() {
+        let colors = [1, 2, 3, 4].map(COLORREF);
+        assert_eq!(with_accent(colors, COLORREF(0xD47800)), [0xF2D7B3, 0xD47800, 3, 4].map(COLORREF));
+    }
+
+    #[test]
+    fn lock_keys_can_share_the_volume_colors() {
+        let mut config = Config { colors: [1, 2, 3, 4].map(COLORREF), ..Default::default() };
+        assert_eq!(config.shown_lock(1), config.locks[1]);
+        config.same_colors = true;
+        assert_eq!(config.shown_lock(1), Lock { colors: [2, 3, 4].map(COLORREF), ..config.locks[1] });
+    }
+
+    #[test]
+    fn config_round_trips_and_rejects_bad_values() {
+        let key = w!("Software\\MonitorVolumeTest");
+        let mut config = Config { layout: 3, accent: true, native_volume: true, same_colors: true, fn_key: 7, display_ms: 3000, liquid_ms: 0, ..Default::default() };
+        config.locks[1] = Lock { enabled: false, style: 1, colors: [5, 6, 7].map(COLORREF) };
+        assert_eq!(*config.color(4 + 3 + 2), COLORREF(7));
+        config.colors[1] = COLORREF(0x123456);
+        config.save_to(key).unwrap();
+        assert_eq!(Config::load_from(key), config);
+
+        write(key, w!("Layout"), REG_DWORD, &99u32).unwrap();
+        write(key, w!("Font"), REG_BINARY, &[1u8; 5]).unwrap();
+        write(key, w!("DisplayMs"), REG_DWORD, &50u32).unwrap();
+        write(key, w!("NumLock"), REG_BINARY, &[1u32, 99, 0, 0, 0]).unwrap();
+        let loaded = Config::load_from(key);
+        assert_eq!(loaded.locks[1], Config::default().locks[1]);
+        assert_eq!((loaded.display_ms, loaded.liquid_ms), (1500, 0));
+        assert_eq!((loaded.layout, loaded.font), (0, Config::default().font));
+        unsafe { _ = RegDeleteKeyW(HKEY_CURRENT_USER, key) };
+    }
+}

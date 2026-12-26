@@ -1,0 +1,70 @@
+# MonitorVolume
+
+Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
+
+![Painel de configurações do MonitorVolume](docs/painel.png)
+
+## Recursos
+
+- **Seis layouts de volume:** Traços, Linha, Blocos, Anel, Número e Vertical.
+- **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
+- **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
+- **Efeito de líquido:** o ícone da tecla enche ao ativar e esvazia ao desativar.
+- **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela e quanto o líquido leva para encher ou esvaziar.
+- **Volume do Windows, se preferir:** você pode manter o indicador original e usar só os das teclas.
+- **Início automático com o Windows.**
+
+![Caps Lock sendo desativado, com o líquido descendo](docs/liquido.png)
+
+## Instalação
+
+Requer Windows 10 ou 11 de 64 bits.
+
+Execute o instalador `MonitorVolume-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
+
+## Como usar
+
+O programa fica na bandeja do sistema, perto do relógio:
+
+- **Clique esquerdo:** abre as configurações.
+- **Clique direito:** mostra o menu com **Configurações** e **Sair**.
+
+As mudanças são salvas na hora, e o indicador aparece na tela para você ver o resultado. Nos seletores de cor e de fonte, confirme em **Aplicar**.
+
+### Sobre o Fn Lock
+
+O Windows não informa o estado do Fn Lock. Alguns teclados enviam um sinal que o programa consegue reconhecer: na aba **Fn Lock**, clique em **Detectar** e pressione a tecla. Se nada acontecer, o seu teclado trata a tecla internamente e não há como exibi-la.
+
+## Compilar
+
+Não é preciso ter o Visual Studio. Instale o Rust pelo [rustup](https://rustup.rs) e prepare as ferramentas:
+
+```powershell
+rustup toolchain install stable-x86_64-pc-windows-gnu
+rustup default stable-x86_64-pc-windows-gnu
+rustup target add x86_64-pc-windows-gnullvm
+```
+
+Depois, na pasta do projeto:
+
+```powershell
+cargo build --release
+```
+
+O programa fica em `target\x86_64-pc-windows-gnullvm\release\monitor-volume.exe`. Para rodar os testes, use `cargo test`.
+
+### Gerar o instalador
+
+Com o [Inno Setup 6](https://jrsoftware.org/isinfo.php) instalado, compile o programa e execute:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\setup.iss
+```
+
+Se o Inno Setup estiver em outra pasta, ajuste o caminho. O instalador é criado em `dist\`.
+
+## Tecnologias
+
+- [Rust](https://www.rust-lang.org) com o crate [`windows`](https://crates.io/crates/windows), direto sobre a API do Windows
+- Direct2D e DirectWrite para o desenho
+- Core Audio para o volume

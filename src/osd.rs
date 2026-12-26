@@ -1,0 +1,272 @@
+//! The on-screen display: position and animation.
+
+use crate::{
+    canvas::*,
+    config::{Config, DISPLAY_MS},
+    layout::{self, LAYOUTS, LOCK_STYLES, LockStyle, State},
+};
+use std::time::Instant;
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::*,
+};
+
+// Sizes in 96-dpi pixels. PAD leaves room for the shadow around the layout.
+const PAD: f32 = 28.0;
+const MARGIN: f32 = 36.0;
+const SLIDE: f32 = 10.0;
+
+pub struct Osd {
+    pub config: Config,
+    /// The lock key to show instead of the volume, and whether it is on.
+    lock: Option<(usize, bool)>,
+    percent: u32,
+    muted: bool,
+    visible: bool,
+    // Animated values, each from 0 to 1.
+    level: f32,
+    mute: f32,
+    light: f32,
+    alpha: f32,
+    /// Whether the last frame asked for another one.
+    moving: bool,
+    last_frame: Instant,
+    position: POINT,
+    dpi: u32,
+    canvas: Option<Canvas>,
+}
+
+impl Osd {
+    pub fn new() -> Self {
+        Osd {
+            config: Config::load(),
+            lock: None,
+            percent: 0,
+            muted: false,
+            visible: false,
+            level: 0.0,
+            mute: 0.0,
+            light: 0.0,
+            alpha: 0.0,
+            moving: false,
+            last_frame: Instant::now(),
+            position: POINT::default(),
+            dpi: 96,
+            canvas: None,
+        }
+    }
+
+    pub fn reload_config(&mut self) {
+        self.config = Config::load();
+        self.release();
+    }
+
+    pub fn release(&mut self) {
+        self.canvas = None;
+    }
+
+    pub fn show_volume(&mut self, percent: u32, muted: bool) -> Result<()> {
+        (self.percent, self.muted) = (percent, muted);
+        self.show(None)
+    }
+
+    /// `replay` runs the whole animation even if the key is already on screen.
+    pub fn show_lock(&mut self, index: usize, on: bool, replay: bool) -> Result<()> {
+        if replay || self.alpha == 0.0 || self.lock.is_none_or(|(shown, _)| shown != index) {
+            self.light = !on as u8 as f32;
+        }
+        self.show(Some((index, on)))
+    }
+
+    /// How long a lock key takes to go from off to on. Without an icon, only the text changes color.
+    fn light_ms(&self) -> u32 {
+        match self.lock {
+            Some((index, _)) if self.config.locks[index].style != 0 => self.config.liquid_ms,
+            _ => *DISPLAY_MS.start(),
+        }
+    }
+
+    /// How long to stay on screen: the chosen time, or longer if the liquid needs it.
+    pub fn display_ms(&self) -> u32 {
+        self.config.display_ms.max(self.light_ms())
+    }
+
+    /// Width, height, and whether it goes to the side of the screen.
+    fn shape(&self) -> (f32, f32, bool) {
+        if let Some((index, _)) = self.lock {
+            let LockStyle { width, height, .. } = LOCK_STYLES[self.config.locks[index].style];
+            (width, height, false)
+        } else {
+            let layout = &LAYOUTS[self.config.layout];
+            (layout.width, layout.height, layout.at_side)
+        }
+    }
+
+    /// Sets what to show and where: the monitor that has the cursor.
+    fn show(&mut self, lock: Option<(usize, bool)>) -> Result<()> {
+        if self.lock.map(|(index, _)| index) != lock.map(|(index, _)| index) {
+            // The size may be another one.
+            self.canvas = None;
+        }
+        self.lock = lock;
+        unsafe {
+            let mut cursor = POINT::default();
+            _ = GetCursorPos(&mut cursor);
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let (mut dpi, mut dpi_y) = (96, 96);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
+            if self.dpi != dpi {
+                self.dpi = dpi;
+                self.canvas = None;
+            }
+            let (width, height, at_side) = self.shape();
+            let (area, px) = (info.rcWork, |v: f32| (v * dpi as f32 / 96.0) as i32);
+            let (width, height) = (px(width + 2.0 * PAD), px(height + 2.0 * PAD));
+            self.position = if at_side {
+                POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
+            } else {
+                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
+            };
+        }
+        if !self.moving {
+            // Do not count the time spent still as animation time.
+            self.last_frame = Instant::now();
+        }
+        self.visible = true;
+        Ok(())
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+        self.last_frame = Instant::now();
+    }
+
+    /// Advances and draws one frame. Returns whether another one is needed.
+    pub fn frame(&mut self, hwnd: HWND) -> bool {
+        let elapsed = if animations_enabled() {
+            let now = Instant::now();
+            now.duration_since(std::mem::replace(&mut self.last_frame, now)).as_secs_f32()
+        } else {
+            f32::INFINITY
+        };
+        let light_time = self.light_ms().max(1) as f32 / 1000.0;
+        let moving = [
+            ease(&mut self.level, self.percent as f32 / 100.0, elapsed),
+            approach(&mut self.light, self.lock.is_some_and(|(_, on)| on) as u8 as f32, elapsed / light_time),
+            ease(&mut self.mute, self.muted as u8 as f32, elapsed),
+            ease(&mut self.alpha, self.visible as u8 as f32, elapsed),
+        ];
+        if self.draw(hwnd).is_err() {
+            // The next frame starts again with a new canvas.
+            self.canvas = None;
+        }
+        unsafe { _ = ShowWindow(hwnd, if self.alpha > 0.0 { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        self.moving = moving.contains(&true);
+        self.moving
+    }
+
+    fn draw(&mut self, hwnd: HWND) -> Result<()> {
+        let (width, height, at_side) = self.shape();
+        if self.canvas.is_none() {
+            let (width, height) = (width + 2.0 * PAD, height + 2.0 * PAD);
+            self.canvas = Some(Canvas::new(width, height, self.dpi, &self.config.font)?);
+        }
+        let canvas = self.canvas.as_ref().unwrap();
+        canvas.draw(|canvas| {
+            canvas.clear();
+            canvas.place(1.0, PAD, PAD);
+            if let Some((index, on)) = self.lock {
+                layout::paint_lock(canvas, index, &self.config.shown_lock(index), on, self.light, true);
+            } else {
+                let state = State { level: self.level, mute: self.mute, muted: self.muted };
+                layout::paint(canvas, &self.config, state, true);
+            }
+        })?;
+        // It comes in from the edge that it sits on.
+        let slide = ((1.0 - self.alpha) * SLIDE * self.dpi as f32 / 96.0) as i32;
+        let mut position = self.position;
+        *(if at_side { &mut position.x } else { &mut position.y }) += slide;
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: (self.alpha * 255.0) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        unsafe {
+            // Other topmost windows may have covered it since the last time.
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+            UpdateLayeredWindow(
+                hwnd, None, Some(&position), Some(&canvas.size), Some(canvas.dc),
+                Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA,
+            )
+        }
+    }
+}
+
+/// Follows the system setting "Animation effects".
+fn animations_enabled() -> bool {
+    let mut enabled = BOOL(1);
+    unsafe {
+        _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION, 0, Some(&mut enabled as *mut _ as _), Default::default(),
+        );
+    }
+    enabled.as_bool()
+}
+
+/// Moves `value` toward `target`. Returns whether it is still on its way.
+fn ease(value: &mut f32, target: f32, elapsed: f32) -> bool {
+    *value += (target - *value) * (1.0 - (-elapsed / 0.06).exp());
+    if (target - *value).abs() < 0.004 {
+        *value = target;
+    }
+    *value != target
+}
+
+/// Moves `value` toward `target` by `step` at most. Returns whether it is still on its way.
+fn approach(value: &mut f32, target: f32, step: f32) -> bool {
+    *value += (target - *value).clamp(-step, step);
+    *value != target
+}
+
+/// Tray icon: four of the ticks from the first layout.
+pub fn icon() -> Result<HICON> {
+    let [start, end, ..] = Config::default().colors.map(rgb);
+    let mut pixels = [0u8; 32 * 32 * 4];
+    for (i, half) in [4, 7, 10, 14].into_iter().enumerate() {
+        let [r, g, b] = mix_rgb(start, end, 0.4 + i as f32 * 0.2).map(|c| (c * 255.0) as u8);
+        for y in 16 - half..16 + half {
+            for x in 2 + i * 8..6 + i * 8 {
+                pixels[(y * 32 + x) * 4..][..4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+    }
+    unsafe { CreateIcon(None, 32, 32, 1, 32, [0u8; 32 * 4].as_ptr(), pixels.as_ptr()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{approach, ease};
+
+    #[test]
+    fn approach_takes_the_chosen_time() {
+        let mut value = 0.0;
+        let frames = (0..200).take_while(|_| approach(&mut value, 1.0, 0.016 / 0.8)).count();
+        assert!((49..=51).contains(&frames) && value == 1.0);
+        assert!(!approach(&mut value, 0.0, f32::INFINITY) && value == 0.0);
+    }
+
+    #[test]
+    fn ease_reaches_target_and_stops() {
+        let mut value = 0.0;
+        let frames = (0..200).take_while(|_| ease(&mut value, 1.0, 0.016)).count();
+        assert!(frames < 60 && value == 1.0);
+        assert!(!ease(&mut value, 0.25, f32::INFINITY) && value == 0.25);
+    }
+}

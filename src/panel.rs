@@ -1,0 +1,1255 @@
+//! The settings panel. Its controls are real windows that we draw ourselves,
+//! so keyboard focus and screen readers work as usual.
+//!
+//! It runs in its own process, because Windows reserves about 50 MB for the first
+//! window with a title bar. That memory goes away when the panel closes.
+
+use crate::{
+    ICON, WM_CONFIG,
+    canvas::*,
+    config::{self, Config, DISPLAY_MS, LIQUID_MS},
+    layout::{self, LAYOUTS, LOCK_STYLES, State},
+    locks,
+    picker::*,
+};
+use std::{cell::{Cell, RefCell}, ops::RangeInclusive};
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Direct2D::Common::D2D_RECT_F, DirectWrite::*, Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+    core::*,
+};
+
+const CLASS: PCWSTR = w!("MonitorVolumePanel");
+/// For the controls that are not buttons: the color areas and the font list.
+const SURFACE_CLASS: PCWSTR = w!("MonitorVolumeSurface");
+
+// Sizes in 96-dpi pixels.
+const WIDTH: f32 = 620.0;
+const HEIGHT: f32 = 676.0;
+const LEFT: f32 = 28.0;
+const CONTENT: f32 = WIDTH - 2.0 * LEFT;
+const GAP: f32 = 12.0;
+const PICKER_TOP: f32 = 228.0;
+const PAD_WIDTH: f32 = 372.0;
+const SIDE: f32 = LEFT + PAD_WIDTH + 16.0;
+const THUMB: f32 = 18.0;
+const ROW: f32 = 36.0;
+const LIST_PADDING: f32 = 8.0;
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
+
+const BACKGROUND: COLORREF = COLORREF(0x120F0E);
+const CARD: COLORREF = COLORREF(0x211C1B);
+const PRESSED: Rgb = [0.15, 0.155, 0.18];
+const OFF: Rgb = [0.27, 0.28, 0.32];
+const WHITE: Rgb = [1.0, 1.0, 1.0];
+const GRAY: Rgb = [0.6, 0.61, 0.65];
+const SELECTED: Rgb = [1.0, 0.42, 0.24];
+
+const LEADING: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+const TRAILING: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
+
+const COLOR_NAMES: [&str; 4] = ["Início do nível", "Fim do nível", "Fundo", "Texto"];
+const LOCK_COLOR_NAMES: [&str; 3] = ["Ativo", "Fundo", "Texto"];
+const PRESETS: [u32; 12] = [
+    0xC7E8FF, 0x47B3FF, 0x3D6BFF, 0x5A38F2, 0xC76BE8, 0xFF7B9B, 0xFF8D4D, 0xE0C638, 0xA0D93D, 0x5AE0B5,
+    0xFFFFFF, 0x120F0E,
+];
+
+// Control ids. 1 and 2 are Enter and Esc.
+const TAB: usize = 100;
+const TIME_TAB: usize = 1 + locks::NAMES.len();
+const NATIVE: usize = TAB + TIME_TAB + 1;
+const LAYOUT: usize = NATIVE + 1;
+const ACCENT: usize = LAYOUT + LAYOUTS.len();
+const SAME: usize = ACCENT + 1;
+const COLOR: usize = SAME + 1;
+const FONT: usize = COLOR + COLOR_NAMES.len();
+const STARTUP: usize = FONT + 1;
+const RESET: usize = STARTUP + 1;
+const ENABLED: usize = RESET + 1;
+const LOCK_STYLE: usize = ENABLED + 1;
+const LOCK_COLOR: usize = LOCK_STYLE + LOCK_STYLES.len();
+const DETECT: usize = LOCK_COLOR + LOCK_COLOR_NAMES.len();
+const DISPLAY: usize = DETECT + 1;
+const LIQUID: usize = DISPLAY + 1;
+const PAD: usize = LIQUID + 1;
+const HUE: usize = PAD + 1;
+const HEX: usize = HUE + 1;
+const PRESET: usize = HEX + 1;
+const SEARCH: usize = PRESET + PRESETS.len();
+const LIST: usize = SEARCH + 1;
+const PREVIOUS_FACE: usize = LIST + 1;
+const NEXT_FACE: usize = PREVIOUS_FACE + 1;
+const CANCEL: usize = NEXT_FACE + 1;
+const APPLY: usize = CANCEL + 1;
+/// The text fields.
+const FIELDS: [usize; 4] = [DISPLAY, LIQUID, HEX, SEARCH];
+
+enum View {
+    Main,
+    /// The settings of the lock key with this index.
+    Lock(usize),
+    Time,
+    /// Edits the color with this index, as in `Config::color`.
+    Color(usize, Hsv),
+    Font(FontPicker),
+}
+
+struct Ui {
+    view: View,
+    /// The saved settings, or a draft while a picker is open.
+    config: Config,
+    /// Waits for the user to press Fn Lock.
+    detecting: bool,
+}
+
+thread_local! {
+    static OSD_WINDOW: Cell<HWND> = Cell::default();
+    static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
+    // Never borrow it across a call that sends messages: those come back to this window.
+    static UI: RefCell<Ui> = RefCell::new(Ui { view: View::Main, config: Config::load(), detecting: false });
+    static EDIT_FONT: Cell<HFONT> = Cell::default();
+    static CARD_BRUSH: HBRUSH = unsafe { CreateSolidBrush(CARD) };
+    static DRAGS_SCROLLBAR: Cell<bool> = const { Cell::new(false) };
+}
+
+fn bounds(id: usize) -> D2D_RECT_F {
+    let third = |column: usize, top, height| {
+        let width = (CONTENT - 2.0 * GAP) / 3.0;
+        area(LEFT + column as f32 * (width + GAP), top, width, height)
+    };
+    match id {
+        NATIVE | ENABLED => area(LEFT, 64.0, CONTENT, 52.0),
+        TAB..NATIVE => {
+            let width = CONTENT / (NATIVE - TAB) as f32;
+            area(LEFT + (id - TAB) as f32 * width, 16.0, width, 34.0)
+        }
+        LAYOUT..ACCENT => {
+            let (column, row) = ((id - LAYOUT) % 3, (id - LAYOUT) / 3);
+            third(column, 128.0 + row as f32 * (120.0 + GAP), 120.0)
+        }
+        ACCENT => area(LEFT + CONTENT - 444.0, 390.0, 232.0, 32.0),
+        SAME => area(LEFT + CONTENT - 200.0, 390.0, 200.0, 32.0),
+        COLOR..FONT => {
+            let width = (CONTENT - 3.0 * GAP) / 4.0;
+            area(LEFT + (id - COLOR) as f32 * (width + GAP), 428.0, width, 60.0)
+        }
+        FONT => area(LEFT, 536.0, CONTENT, 52.0),
+        STARTUP | RESET => {
+            let width = (CONTENT - GAP) / 2.0;
+            area(LEFT + (id - STARTUP) as f32 * (width + GAP), 600.0, width, 52.0)
+        }
+
+        LOCK_STYLE..LOCK_COLOR => third(id - LOCK_STYLE, 260.0, 120.0),
+        LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 428.0, 60.0),
+        DETECT => area(LEFT, 508.0, CONTENT, 52.0),
+
+        DISPLAY | LIQUID => {
+            let r = field(id);
+            area(r.left + 12.0, r.top + 10.0, 52.0, 20.0)
+        }
+
+        PAD => area(LEFT, PICKER_TOP, PAD_WIDTH, 276.0),
+        HUE => area(LEFT, 520.0, PAD_WIDTH, 28.0),
+        HEX => area(SIDE + 16.0, PICKER_TOP + 12.0, WIDTH - LEFT - SIDE - 32.0, 20.0),
+        PRESET..SEARCH => {
+            let (column, row) = ((id - PRESET) % 4, (id - PRESET) / 4);
+            area(SIDE + column as f32 * 46.0, 316.0 + row as f32 * 46.0, 38.0, 38.0)
+        }
+
+        SEARCH => area(LEFT + 72.0, PICKER_TOP + 12.0, CONTENT - 88.0, 20.0),
+        LIST => area(LEFT, 284.0, CONTENT, ROW * FontPicker::ROWS as f32 + 2.0 * LIST_PADDING),
+        PREVIOUS_FACE => area(LEFT + CONTENT - 268.0, 534.0, 36.0, 36.0),
+        NEXT_FACE => area(LEFT + CONTENT - 44.0, 534.0, 36.0, 36.0),
+
+        CANCEL => area(LEFT + CONTENT - 252.0, 610.0, 120.0, 34.0),
+        _ => area(LEFT + CONTENT - 120.0, 610.0, 120.0, 34.0),
+    }
+}
+
+/// The card around a text field.
+fn field(id: usize) -> D2D_RECT_F {
+    match id {
+        HEX => area(SIDE, PICKER_TOP, WIDTH - LEFT - SIDE, 44.0),
+        DISPLAY | LIQUID => area(LEFT + CONTENT - 122.0, 82.0 + (id - DISPLAY) as f32 * 88.0, 106.0, 40.0),
+        _ => area(LEFT, PICKER_TOP, CONTENT, 44.0),
+    }
+}
+
+impl View {
+    fn has(&self, id: usize) -> bool {
+        match self {
+            View::Main => id <= RESET,
+            View::Lock(lock) => {
+                id < NATIVE || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
+            }
+            View::Time => id < NATIVE || [DISPLAY, LIQUID].contains(&id),
+            View::Color(..) => (PAD..SEARCH).contains(&id) || id >= CANCEL,
+            View::Font(_) => id >= SEARCH,
+        }
+    }
+}
+
+/// The text that screen readers announce.
+fn caption(id: usize, ui: &Ui) -> String {
+    let config = &ui.config;
+    let on_off = |name: &str, on| format!("{name}, {}", if on { "ligado" } else { "desligado" });
+    match (id, &ui.view) {
+        (TAB..NATIVE, view) => {
+            let selected = if id - TAB == tab(view) { ", selecionado" } else { "" };
+            format!("{}{selected}", tab_name(id - TAB))
+        }
+        (SAME, _) => on_off("Mesmas cores no volume e em todas as teclas", config.same_colors),
+        (NATIVE, _) => on_off("Usar o layout do MonitorVolume", !config.native_volume),
+        (ENABLED, View::Lock(i)) => {
+            on_off(&format!("Mostrar o {}", locks::NAMES[*i]), config.locks[*i].enabled)
+        }
+        (LOCK_STYLE..LOCK_COLOR, View::Lock(i)) => {
+            let selected = if id - LOCK_STYLE == config.locks[*i].style { ", selecionado" } else { "" };
+            format!("Estilo {}{selected}", LOCK_STYLES[id - LOCK_STYLE].name)
+        }
+        (LOCK_COLOR..DETECT, View::Lock(i)) => {
+            let color = id - LOCK_COLOR;
+            format!("Cor: {}, {}", LOCK_COLOR_NAMES[color], hex(config.shown_lock(*i).colors[color]))
+        }
+        (DETECT, View::Lock(_)) => format!("Tecla Fn Lock, {}", detection(ui)),
+        (LAYOUT..ACCENT, _) => {
+            let selected = if id - LAYOUT == config.layout { ", selecionado" } else { "" };
+            format!("Layout {}{selected}", LAYOUTS[id - LAYOUT].name)
+        }
+        (ACCENT, _) if config.accent => "Usar a cor de destaque do Windows, ligado".into(),
+        (ACCENT, _) => "Usar a cor de destaque do Windows, desligado".into(),
+        (COLOR..FONT, _) => {
+            format!("Cor: {}, {}", COLOR_NAMES[id - COLOR], hex(config.shown_colors()[id - COLOR]))
+        }
+        (FONT, _) => format!("Fonte: {}", font_name(config)),
+        (STARTUP, _) if config::starts_with_windows() => "Iniciar com o Windows, ligado".into(),
+        (STARTUP, _) => "Iniciar com o Windows, desligado".into(),
+        (RESET, _) => "Restaurar padrão".into(),
+        (PAD, View::Color(_, c)) => {
+            format!("Saturação {:.0}%, brilho {:.0}%", c.saturation * 100.0, c.value * 100.0)
+        }
+        (HUE, View::Color(_, c)) => format!("Matiz {:.0} graus", c.hue * 360.0),
+
+        (HEX | SEARCH, _) => String::new(),
+        (PRESET..SEARCH, _) => format!("Sugestão {}", hex(COLORREF(PRESETS[id - PRESET]))),
+        (LIST, View::Font(p)) => format!("Fontes, {}", p.family.map_or("nenhuma", |i| &p.families[i].name)),
+        (PREVIOUS_FACE, View::Font(p)) => format!("Estilo anterior, atual {}", face_name(p)),
+        (NEXT_FACE, View::Font(p)) => format!("Próximo estilo, atual {}", face_name(p)),
+        (CANCEL, _) => "Cancelar".into(),
+        (APPLY, _) => "Aplicar".into(),
+        _ => String::new(),
+    }
+}
+
+fn tab_name(tab: usize) -> &'static str {
+    match tab {
+        0 => "Volume",
+        TIME_TAB => "Tempo",
+        _ => locks::NAMES[tab - 1],
+    }
+}
+
+/// The tab that a view belongs to: 0 for the volume, 1 + the index of a lock key, or `TIME_TAB`.
+fn tab(view: &View) -> usize {
+    match view {
+        View::Main | View::Font(_) => 0,
+        View::Lock(lock) => lock + 1,
+        View::Time => TIME_TAB,
+        // After the volume colors, each lock key has three.
+        View::Color(index, _) => index.checked_sub(COLOR_NAMES.len()).map_or(0, |i| i / 3 + 1),
+    }
+}
+
+fn color_name(index: usize) -> &'static str {
+    match index.checked_sub(COLOR_NAMES.len()) {
+        None => COLOR_NAMES[index],
+        Some(index) => LOCK_COLOR_NAMES[index % 3],
+    }
+}
+
+fn detection(ui: &Ui) -> &'static str {
+    match ui.detecting {
+        true => "Ligue o Fn Lock agora…",
+        false if ui.config.fn_key != 0 => "Detectada. Detectar de novo",
+        false => "Detectar",
+    }
+}
+
+fn hex(color: COLORREF) -> String {
+    format!("#{:06X}", color.0.swap_bytes() >> 8)
+}
+
+fn parse_hex(text: &str) -> Option<COLORREF> {
+    let digits = text.trim().trim_start_matches('#');
+    // from_str_radix would also take a sign.
+    let valid = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    valid.then(|| COLORREF(u32::from_str_radix(digits, 16).unwrap().swap_bytes() >> 8))
+}
+
+fn font_name(config: &Config) -> String {
+    let name = &config.font.lfFaceName;
+    String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())])
+}
+
+fn face_name(picker: &FontPicker) -> &str {
+    picker.faces.get(picker.face).map_or("", |f| &f.name)
+}
+
+/// Shows the panel until the user closes it, or brings an open one to the front.
+pub fn run(osd_window: HWND) -> Result<()> {
+    unsafe {
+        if let Ok(open) = FindWindowW(CLASS, None) {
+            _ = ShowWindow(open, SW_RESTORE);
+            _ = SetForegroundWindow(open);
+            return Ok(());
+        }
+        OSD_WINDOW.set(osd_window);
+
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            hIcon: ICON.get(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(surface_wndproc),
+            hInstance: instance,
+            lpszClassName: SURFACE_CLASS,
+            hCursor: LoadCursorW(None, IDC_HAND)?,
+            ..Default::default()
+        });
+
+        let mut cursor = POINT::default();
+        _ = GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+        let (mut dpi, mut dpi_y) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
+        let mut frame = RECT { right: px(WIDTH, dpi), bottom: px(HEIGHT, dpi), ..Default::default() };
+        AdjustWindowRectExForDpi(&mut frame, STYLE, false, WINDOW_EX_STYLE(0), dpi)?;
+        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let work = info.rcWork;
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0), CLASS, w!("MonitorVolume"), STYLE,
+            (work.left + work.right - width) / 2, work.top.max((work.top + work.bottom - height) / 2),
+            width, height, None, None, Some(instance), None,
+        )?;
+        // Older versions of Windows keep their usual title bar.
+        let dark = BOOL(1);
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &BACKGROUND as *const _ as _, 4);
+
+        for id in TAB..=APPLY {
+            let (class, style) = match id {
+                PAD | HUE | LIST => (SURFACE_CLASS, 0),
+                HEX => (w!("EDIT"), ES_AUTOHSCROLL | ES_UPPERCASE),
+                SEARCH => (w!("EDIT"), ES_AUTOHSCROLL),
+                DISPLAY | LIQUID => (w!("EDIT"), ES_NUMBER | ES_RIGHT),
+                _ => (w!("BUTTON"), BS_OWNERDRAW),
+            };
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0), class, None, WS_CHILD | WS_TABSTOP | WINDOW_STYLE(style as u32),
+                0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None,
+            )?;
+        }
+        for (id, limit) in [(HEX, 7), (SEARCH, 40), (DISPLAY, 5), (LIQUID, 5)] {
+            SendMessageW(control(hwnd, id), EM_SETLIMITTEXT, Some(WPARAM(limit)), None);
+        }
+        place_controls(hwnd);
+        // Show the focus ring only for whoever uses the keyboard.
+        SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), None);
+        _ = ShowWindow(hwnd, SW_SHOW);
+        _ = SetForegroundWindow(hwnd);
+        open_view(hwnd, View::Main, LAYOUT + Config::load().layout);
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            // Gives the panel its keyboard navigation.
+            if !IsDialogMessageW(hwnd, &message).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        // Direct2D crashes if it is released as late as the thread locals are.
+        CANVAS.set(None);
+        UI.with_borrow_mut(|ui| ui.view = View::Main);
+    }
+    Ok(())
+}
+
+/// Closes the panel, if it is open.
+pub fn close() {
+    unsafe {
+        if let Ok(open) = FindWindowW(CLASS, None) {
+            _ = PostMessageW(Some(open), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn px(value: f32, dpi: u32) -> i32 {
+    (value * dpi as f32 / 96.0) as i32
+}
+
+fn px_rect(r: D2D_RECT_F, dpi: u32) -> RECT {
+    RECT { left: px(r.left, dpi), top: px(r.top, dpi), right: px(r.right, dpi), bottom: px(r.bottom, dpi) }
+}
+
+fn control(hwnd: HWND, id: usize) -> HWND {
+    unsafe { GetDlgItem(Some(hwnd), id as i32) }.unwrap_or_default()
+}
+
+fn text_of(hwnd: HWND, id: usize) -> String {
+    let mut text = [0; 256];
+    let length = unsafe { GetWindowTextW(control(hwnd, id), &mut text) };
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
+/// Fits the controls to the scale of the monitor.
+fn place_controls(hwnd: HWND) {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let font = CreateFontW(
+            -px(14.0, dpi), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
+        );
+        for id in TAB..=APPLY {
+            let r = px_rect(bounds(id), dpi);
+            _ = MoveWindow(control(hwnd, id), r.left, r.top, r.right - r.left, r.bottom - r.top, true);
+        }
+        for id in FIELDS {
+            SendMessageW(control(hwnd, id), WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+        _ = DeleteObject(EDIT_FONT.replace(font).into());
+    }
+    CANVAS.set(None);
+}
+
+/// Switches to another view and focuses one of its controls.
+fn open_view(hwnd: HWND, view: View, focus: usize) {
+    UI.with_borrow_mut(|ui| {
+        ui.config = Config::load();
+        ui.view = view;
+        ui.detecting = false;
+    });
+    CANVAS.set(None);
+    unsafe {
+        _ = SetWindowTextW(control(hwnd, SEARCH), w!(""));
+        let shown = |id| UI.with_borrow(|ui| ui.view.has(id));
+        // Show first and hide last, so that the focus always has somewhere to be.
+        for id in (TAB..=APPLY).filter(|&id| shown(id)) {
+            _ = ShowWindow(control(hwnd, id), SW_SHOWNA);
+        }
+        _ = SetFocus(Some(control(hwnd, focus)));
+        for id in (TAB..=APPLY).filter(|&id| !shown(id)) {
+            _ = ShowWindow(control(hwnd, id), SW_HIDE);
+        }
+    }
+    refresh(hwnd);
+}
+
+/// Updates the texts and draws everything again.
+fn refresh(hwnd: HWND) {
+    update_captions(hwnd, TAB..=APPLY);
+    update_hex(hwnd);
+    for id in [DISPLAY, LIQUID] {
+        let current = UI.with_borrow_mut(|ui| *time(&mut ui.config, id).0);
+        if text_of(hwnd, id).parse() != Ok(current) {
+            unsafe { _ = SetWindowTextW(control(hwnd, id), &HSTRING::from(current.to_string())) };
+        }
+    }
+    unsafe { _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
+}
+
+fn update_captions(hwnd: HWND, ids: impl Iterator<Item = usize>) {
+    for id in ids.filter(|id| !FIELDS.contains(id)) {
+        let text = UI.with_borrow(|ui| caption(id, ui));
+        // A button draws itself again for each new text, even if it is the same.
+        if text != text_of(hwnd, id) {
+            unsafe { _ = SetWindowTextW(control(hwnd, id), &HSTRING::from(text)) };
+        }
+    }
+}
+
+/// The setting that a time field edits, and what it can be.
+fn time(config: &mut Config, id: usize) -> (&mut u32, RangeInclusive<u32>) {
+    if id == DISPLAY { (&mut config.display_ms, DISPLAY_MS) } else { (&mut config.liquid_ms, LIQUID_MS) }
+}
+
+/// Saves the typed time. While the user still types, only a valid one counts;
+/// afterwards the nearest valid one replaces it, or the current one if the field is empty.
+fn edit_time(hwnd: HWND, id: usize, finished: bool) -> Result<()> {
+    let typed = text_of(hwnd, id).parse::<u32>().ok();
+    let config = UI.with_borrow_mut(|ui| {
+        let (value, range) = time(&mut ui.config, id);
+        let typed = typed.map(|ms| if finished { ms.clamp(*range.start(), *range.end()) } else { ms });
+        let new = typed.filter(|ms| range.contains(ms) && ms != value)?;
+        *value = new;
+        Some(ui.config)
+    });
+    if let Some(config) = config {
+        config.save()?;
+        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(TIME_TAB), LPARAM(0))? };
+    }
+    if finished {
+        refresh(hwnd);
+    }
+    Ok(())
+}
+
+/// Shows the current color in the text field, unless that is what is typed there.
+fn update_hex(hwnd: HWND) {
+    let color = UI.with_borrow_mut(|ui| match ui.view {
+        View::Color(index, _) => Some(*ui.config.color(index)),
+        _ => None,
+    });
+    if color.is_some() && parse_hex(&text_of(hwnd, HEX)) != color {
+        unsafe { _ = SetWindowTextW(control(hwnd, HEX), &HSTRING::from(hex(color.unwrap()))) };
+    }
+}
+
+/// Changes the color being edited, in the draft only.
+fn edit_color(hwnd: HWND, change: impl FnOnce(&mut Hsv)) {
+    UI.with_borrow_mut(|ui| {
+        if let View::Color(index, color) = &mut ui.view {
+            change(color);
+            *ui.config.color(*index) = colorref(color.rgb());
+        }
+    });
+    update_captions(hwnd, PAD..=HUE);
+    update_hex(hwnd);
+    // Not the other controls: this runs for each mouse movement.
+    unsafe {
+        for window in [hwnd, control(hwnd, PAD), control(hwnd, HUE)] {
+            _ = InvalidateRect(Some(window), None, false);
+        }
+    }
+}
+
+/// Changes the font picker, and the font in the draft if the selection moved.
+fn edit_font(hwnd: HWND, change: impl FnOnce(&mut FontPicker) -> Result<()>) -> Result<()> {
+    let mut selected = false;
+    let result = UI.with_borrow_mut(|ui| {
+        let View::Font(picker) = &mut ui.view else { return Ok(()) };
+        let before = (picker.family, picker.face);
+        change(picker)?;
+        if before != (picker.family, picker.face)
+            && let Some(font) = picker.logfont()
+        {
+            ui.config.font = font;
+            CANVAS.set(None);
+            selected = true;
+        }
+        Ok(())
+    });
+    if selected {
+        refresh(hwnd);
+    } else {
+        // Scrolling and searching only change the list.
+        unsafe { _ = InvalidateRect(Some(control(hwnd, LIST)), None, false) };
+    }
+    result
+}
+
+fn click(hwnd: HWND, id: usize) -> Result<()> {
+    let mut config = UI.with_borrow(|ui| ui.config);
+    let current = UI.with_borrow(|ui| tab(&ui.view));
+    match id {
+        TAB..NATIVE => {
+            let view = match id - TAB {
+                0 => View::Main,
+                TIME_TAB => View::Time,
+                tab => View::Lock(tab - 1),
+            };
+            open_view(hwnd, view, id);
+            return Ok(());
+        }
+        NATIVE => config.native_volume = !config.native_volume,
+        SAME => config.same_colors = !config.same_colors,
+        ENABLED..DETECT if current > 0 => {
+            let lock = &mut config.locks[current - 1];
+            match id {
+                ENABLED => lock.enabled = !lock.enabled,
+                LOCK_STYLE..LOCK_COLOR => lock.style = id - LOCK_STYLE,
+                _ => {
+                    let index = COLOR_NAMES.len() + (current - 1) * 3 + id - LOCK_COLOR;
+                    if config.same_colors {
+                        // Choosing the color of one key separates them all, starting from what was on screen.
+                        config.locks = std::array::from_fn(|i| config.shown_lock(i));
+                        config.same_colors = false;
+                    }
+                    open_view(hwnd, View::Color(index, Hsv::from_rgb(rgb(*config.color(index)))), PAD);
+                    UI.with_borrow_mut(|ui| ui.config = config);
+                    refresh(hwnd);
+                    return Ok(());
+                }
+            }
+        }
+        DETECT => {
+            locks::listen(hwnd, true)?;
+            UI.with_borrow_mut(|ui| ui.detecting = !ui.detecting);
+            refresh(hwnd);
+            return Ok(());
+        }
+        LAYOUT..ACCENT => config.layout = id - LAYOUT,
+        COLOR..FONT => {
+            let index = id - COLOR;
+            open_view(hwnd, View::Color(index, Hsv::from_rgb(rgb(config.shown_colors()[index]))), PAD);
+            if config.accent && index < 2 {
+                // Choosing a level color leaves the accent color, starting from what was on screen.
+                UI.with_borrow_mut(|ui| {
+                    ui.config.colors = config.shown_colors();
+                    ui.config.accent = false;
+                });
+                refresh(hwnd);
+            }
+            return Ok(());
+        }
+        ACCENT => config.accent = !config.accent,
+        FONT => {
+            open_view(hwnd, View::Font(FontPicker::new(&config.font)?), SEARCH);
+            return Ok(());
+        }
+        STARTUP => {
+            config::set_starts_with_windows(!config::starts_with_windows())?;
+            refresh(hwnd);
+            return Ok(());
+        }
+        // Not what the keyboard sends: that is no preference.
+        RESET => config = Config { fn_key: config.fn_key, ..Config::default() },
+        PRESET..SEARCH => {
+            edit_color(hwnd, |color| *color = Hsv::from_rgb(rgb(COLORREF(PRESETS[id - PRESET]))));
+            return Ok(());
+        }
+        PREVIOUS_FACE | NEXT_FACE => {
+            return edit_font(hwnd, |picker| {
+                picker.step_face(id == NEXT_FACE);
+                Ok(())
+            });
+        }
+        CANCEL | APPLY => {}
+        _ => return Ok(()),
+    }
+    if id != CANCEL {
+        config.save()?;
+        // The display shows itself with the new look.
+        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
+    }
+    let focus = UI.with_borrow(|ui| match ui.view {
+        View::Main | View::Lock(_) | View::Time => id,
+        View::Color(index, _) if current > 0 => LOCK_COLOR + (index - COLOR_NAMES.len()) % 3,
+        View::Color(index, _) => COLOR + index,
+        View::Font(_) => FONT,
+    });
+    open_view(hwnd, if current > 0 { View::Lock(current - 1) } else { View::Main }, focus);
+    Ok(())
+}
+
+/// Takes the pressed key as Fn Lock. The user was asked to turn it on, so from here on its state is known.
+fn detect(hwnd: HWND, input: LPARAM) -> Result<()> {
+    let Some(key) = locks::unknown_key(input).filter(|_| UI.with_borrow(|ui| ui.detecting)) else {
+        return Ok(());
+    };
+    let mut config = UI.with_borrow(|ui| ui.config);
+    config.fn_key = key;
+    config.locks[locks::FN].enabled = true;
+    config.save()?;
+    config::set_fn_lock(true)?;
+    unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(locks::FN + 1), LPARAM(0))? };
+    open_view(hwnd, View::Lock(locks::FN), DETECT);
+    Ok(())
+}
+
+/// The mouse is down on a surface, at a position in 96-dpi pixels.
+fn point(hwnd: HWND, id: usize, x: f32, y: f32, first: bool) -> Result<()> {
+    let r = bounds(id);
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    match id {
+        PAD => edit_color(hwnd, |color| {
+            color.saturation = (x / width).clamp(0.0, 1.0);
+            color.value = 1.0 - (y / height).clamp(0.0, 1.0);
+        }),
+        HUE => edit_color(hwnd, |color| color.hue = (x / width).clamp(0.0, 1.0)),
+        _ => {
+            if first {
+                DRAGS_SCROLLBAR.set(x > width - 20.0);
+            }
+            return edit_font(hwnd, |picker| {
+                let row = (y - LIST_PADDING) / ROW;
+                if DRAGS_SCROLLBAR.get() {
+                    // Centers the visible part on the mouse.
+                    let rows = FontPicker::ROWS as f32;
+                    picker.scroll_to((row / rows * picker.shown.len() as f32 - rows / 2.0).max(0.0) as usize);
+                } else if first && (0.0..FontPicker::ROWS as f32).contains(&row) {
+                    return picker.select_row(picker.top + row as usize);
+                }
+                Ok(())
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A key went down on a surface.
+fn key(hwnd: HWND, id: usize, key: VIRTUAL_KEY) -> Result<()> {
+    let (x, y) = match key {
+        VK_LEFT => (-1, 0),
+        VK_RIGHT => (1, 0),
+        VK_UP => (0, -1),
+        VK_DOWN => (0, 1),
+        VK_PRIOR => (0, -(FontPicker::ROWS as i32)),
+        VK_NEXT => (0, FontPicker::ROWS as i32),
+        VK_HOME => (0, -0xFFFF),
+        VK_END => (0, 0xFFFF),
+        _ => return Ok(()),
+    };
+    match id {
+        PAD => edit_color(hwnd, |color| {
+            color.saturation = (color.saturation + x as f32 * 0.02).clamp(0.0, 1.0);
+            color.value = (color.value - y.clamp(-5, 5) as f32 * 0.02).clamp(0.0, 1.0);
+        }),
+        HUE => edit_color(hwnd, |color| color.hue = (color.hue + (x - y.signum()) as f32 / 120.0).clamp(0.0, 1.0)),
+        _ => {
+            return edit_font(hwnd, |picker| {
+                let last = picker.shown.len().saturating_sub(1) as i32;
+                let row = picker.row().map_or(0, |row| (row as i32 + y).clamp(0, last));
+                picker.select_row(row as usize)
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Draws on the panel's canvas and copies `rect`, in real pixels, to the top left of `dc`.
+fn draw(hwnd: HWND, dc: HDC, rect: RECT, paint: impl FnOnce(&Canvas, &Ui)) -> Result<()> {
+    UI.with_borrow(|ui| {
+        CANVAS.with_borrow_mut(|canvas| {
+            if canvas.is_none() {
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                *canvas = Some(Canvas::new(WIDTH, HEIGHT, dpi, &ui.config.font)?);
+            }
+            let canvas = canvas.as_ref().unwrap();
+            canvas.draw(|canvas| {
+                canvas.place(1.0, 0.0, 0.0);
+                paint(canvas, ui);
+            })?;
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            unsafe { BitBlt(dc, 0, 0, width, height, Some(canvas.dc), rect.left, rect.top, SRCCOPY) }
+        })
+    })
+}
+
+fn text(canvas: &Canvas, text: &str, size: f32, color: Rgb, align: DWRITE_TEXT_ALIGNMENT, rect: D2D_RECT_F) {
+    canvas.color(color, 1.0);
+    _ = canvas.text(text, &canvas.ui_font, size, align, rect);
+}
+
+fn fill(canvas: &Canvas, r: D2D_RECT_F, radius: f32, color: Rgb) {
+    canvas.color(color, 1.0);
+    canvas.fill(r.left, r.top, r.right - r.left, r.bottom - r.top, radius);
+}
+
+fn outline(canvas: &Canvas, r: D2D_RECT_F, radius: f32, color: Rgb) {
+    canvas.color(color, 1.0);
+    canvas.stroke(r.left, r.top, r.right - r.left, r.bottom - r.top, radius, 2.0);
+}
+
+/// A layout with the current colors and font, centered in `r`.
+fn sample(canvas: &Canvas, config: &Config, r: D2D_RECT_F) {
+    let layout = &LAYOUTS[config.layout];
+    fit(canvas, layout.width, layout.height, r, || {
+        layout::paint(canvas, config, State { level: 0.65, mute: 0.0, muted: false }, false)
+    });
+}
+
+/// Scales down what `paint` draws, if needed, and centers it in `r`.
+fn fit(canvas: &Canvas, content_width: f32, content_height: f32, r: D2D_RECT_F, paint: impl FnOnce()) {
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    let scale = (width / content_width).min(height / content_height).min(1.0);
+    canvas.place(
+        scale, r.left + (width - content_width * scale) / 2.0, r.top + (height - content_height * scale) / 2.0,
+    );
+    paint();
+    canvas.place(1.0, 0.0, 0.0);
+}
+
+/// A lock key, on or off, centered in `r`.
+fn lock_sample(canvas: &Canvas, index: usize, lock: &config::Lock, on: bool, r: D2D_RECT_F) {
+    let style = &LOCK_STYLES[lock.style];
+    fit(canvas, style.width, style.height, r, || {
+        layout::paint_lock(canvas, index, lock, on, on as u8 as f32, false)
+    });
+}
+
+/// The same lock key on and off, side by side.
+fn lock_samples(canvas: &Canvas, config: &Config, index: usize, r: D2D_RECT_F) {
+    let middle = (r.left + r.right) / 2.0;
+    let lock = &config.shown_lock(index);
+    lock_sample(canvas, index, lock, true, D2D_RECT_F { right: middle - 8.0, ..r });
+    lock_sample(canvas, index, lock, false, D2D_RECT_F { left: middle + 8.0, ..r });
+}
+
+/// Fades what has no effect with the current settings.
+fn fade(canvas: &Canvas, r: D2D_RECT_F) {
+    canvas.color(rgb(BACKGROUND), 0.6);
+    canvas.fill(r.left, r.top, r.right - r.left, r.bottom - r.top, 0.0);
+}
+
+fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
+    fill(canvas, area(0.0, 0.0, WIDTH, HEIGHT), 0.0, rgb(BACKGROUND));
+    let heading = |title, left, top| text(canvas, title, 13.0, GRAY, LEADING, area(left, top, 300.0, 24.0));
+    let title = match &ui.view {
+        View::Main => {
+            heading("Cores", LEFT, 396.0);
+            heading("Fonte", LEFT, 504.0);
+            return;
+        }
+        View::Lock(index) => {
+            let preview = area(LEFT, 128.0, CONTENT, 120.0);
+            fill(canvas, preview, 12.0, rgb(CARD));
+            lock_samples(canvas, &ui.config, *index, area(LEFT + 16.0, 138.0, CONTENT - 32.0, 100.0));
+            if !ui.config.locks[*index].enabled {
+                fade(canvas, preview);
+            }
+            heading("Cores", LEFT, 396.0);
+            if *index == locks::FN {
+                let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
+                note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 572.0);
+                note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 590.0);
+            }
+            return;
+        }
+        View::Time => {
+            let rows = [
+                (DISPLAY, "Tempo de exibição", "Quanto tempo o indicador fica na tela.", DISPLAY_MS),
+                (LIQUID, "Tempo do líquido", "Quanto o ícone da tecla leva para encher ou esvaziar.", LIQUID_MS),
+            ];
+            for (id, name, note, range) in rows {
+                let input = field(id);
+                let card = area(LEFT, input.top - 18.0, CONTENT, 76.0);
+                fill(canvas, card, 12.0, rgb(CARD));
+                text(canvas, name, 14.0, WHITE, LEADING, area(LEFT + 16.0, card.top + 10.0, 400.0, 20.0));
+                text(canvas, note, 12.0, GRAY, LEADING, area(LEFT + 16.0, card.top + 31.0, 400.0, 18.0));
+                let range = format!("De {} a {} ms", range.start(), range.end());
+                text(canvas, &range, 12.0, GRAY, LEADING, area(LEFT + 16.0, card.top + 48.0, 400.0, 18.0));
+                outline(canvas, input, 10.0, if focus == id { SELECTED } else { OFF });
+                text(canvas, "ms", 13.0, GRAY, TRAILING, area(input.left, input.top, 94.0, 40.0));
+            }
+            let note = "Se o líquido demorar mais que o tempo de exibição, o indicador espera ele terminar.";
+            text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 240.0, CONTENT, 18.0));
+            return;
+        }
+        View::Color(index, _) if tab(&ui.view) > 0 => {
+            &format!("{}: {}", tab_name(tab(&ui.view)), color_name(*index))
+        }
+        View::Color(index, _) => color_name(*index),
+        View::Font(_) => "Fonte",
+    };
+    text(canvas, title, 16.0, WHITE, LEADING, area(LEFT, 18.0, CONTENT, 28.0));
+    fill(canvas, area(LEFT, 56.0, CONTENT, 156.0), 12.0, rgb(CARD));
+    let preview = area(LEFT + 16.0, 66.0, CONTENT - 32.0, 136.0);
+    match tab(&ui.view) {
+        0 => sample(canvas, &ui.config, preview),
+        tab => lock_samples(canvas, &ui.config, tab - 1, preview),
+    }
+
+    let input = if let View::Font(_) = ui.view { SEARCH } else { HEX };
+    fill(canvas, field(input), 12.0, rgb(CARD));
+    if focus == input {
+        outline(canvas, field(input), 12.0, SELECTED);
+    }
+    if let View::Font(picker) = &ui.view {
+        text(canvas, "Buscar", 13.0, GRAY, LEADING, area(LEFT + 16.0, PICKER_TOP, 60.0, 44.0));
+        let row = area(LEFT, 528.0, CONTENT, 48.0);
+        fill(canvas, row, 12.0, rgb(CARD));
+        text(canvas, "Estilo", 13.0, GRAY, LEADING, area(LEFT + 16.0, row.top, 200.0, 48.0));
+        let (left, right) = (bounds(PREVIOUS_FACE).right, bounds(NEXT_FACE).left);
+        text(canvas, face_name(picker), 14.0, WHITE, CENTER, area(left, row.top, right - left, 48.0));
+    } else {
+        heading("Sugestões", SIDE, 284.0);
+    }
+}
+
+fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
+    let config = &ui.config;
+    let r = bounds(id);
+    let (x, y, width, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+    let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
+    let on_card = matches!(id, PREVIOUS_FACE | NEXT_FACE);
+    fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
+    if ![ACCENT, SAME].contains(&id) && (id >= NATIVE || id - TAB == tab(&ui.view)) {
+        fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
+    }
+
+    // An option with a preview above its name.
+    let option = |name, selected| {
+        let color = if selected { WHITE } else { GRAY };
+        text(canvas, name, 13.0, color, CENTER, area(x, y + 88.0, width, 24.0));
+        if selected {
+            outline(canvas, r, 12.0, SELECTED);
+        }
+    };
+    let color_card = |name, color| {
+        swatch(canvas, area(x + 12.0, y + 18.0, 24.0, 24.0), color);
+        text(canvas, name, 12.0, WHITE, LEADING, area(x + 44.0, y + 12.0, 90.0, 18.0));
+        text(canvas, &hex(color), 11.0, GRAY, LEADING, area(x + 44.0, y + 30.0, 90.0, 18.0));
+    };
+    let switch = |name, on| {
+        text(canvas, name, 14.0, WHITE, LEADING, area(x + 16.0, y, width - 80.0, height));
+        toggle(canvas, x + width - 56.0, y + 15.0, on);
+    };
+    // Only the views of the lock keys have the controls that use this.
+    let lock_index = tab(&ui.view).saturating_sub(1).min(locks::FN);
+    let lock = &config.shown_lock(lock_index);
+    // The lock keys may still use the colors of the volume.
+    let unused = if config.same_colors { LAYOUT..ACCENT } else { LAYOUT..FONT };
+    let mut faded = config.native_volume && unused.contains(&id) && id != SAME;
+    let small_switch = |name, on| {
+        text(canvas, name, 13.0, GRAY, TRAILING, area(x, y, width - 56.0, height));
+        toggle(canvas, x + width - 46.0, y + 5.0, on);
+    };
+    match id {
+        TAB..NATIVE => {
+            let color = if id - TAB == tab(&ui.view) { WHITE } else { GRAY };
+            text(canvas, tab_name(id - TAB), 13.0, color, CENTER, r);
+        }
+        ENABLED => switch(&*format!("Mostrar o {}", locks::NAMES[lock_index]), lock.enabled),
+        LOCK_STYLE..LOCK_COLOR => {
+            let style = id - LOCK_STYLE;
+            let sample = config::Lock { style, ..*lock };
+            lock_sample(canvas, lock_index, &sample, true, area(x + 12.0, y + 10.0, width - 24.0, 72.0));
+            option(LOCK_STYLES[style].name, style == lock.style);
+            faded = !lock.enabled;
+        }
+        LOCK_COLOR..DETECT => {
+            color_card(LOCK_COLOR_NAMES[id - LOCK_COLOR], lock.colors[id - LOCK_COLOR]);
+            faded = !lock.enabled;
+        }
+        DETECT => {
+            text(canvas, "Tecla Fn Lock", 14.0, WHITE, LEADING, area(x + 16.0, y, 200.0, height));
+            let color = if ui.detecting { SELECTED } else { GRAY };
+            text(canvas, detection(ui), 13.0, color, TRAILING, area(x, y, width - 16.0, height));
+        }
+        LAYOUT..ACCENT => {
+            let index = id - LAYOUT;
+            sample(canvas, &Config { layout: index, ..*config }, area(x + 12.0, y + 10.0, width - 24.0, 72.0));
+            option(LAYOUTS[index].name, index == config.layout);
+        }
+        COLOR..FONT => {
+            color_card(COLOR_NAMES[id - COLOR], config.shown_colors()[id - COLOR]);
+        }
+        FONT => {
+            canvas.color(WHITE, 1.0);
+            _ = canvas.text(&font_name(config), &canvas.font, 18.0, LEADING, area(x + 16.0, y, 400.0, height));
+            text(canvas, "Alterar", 13.0, GRAY, TRAILING, area(x, y, width - 16.0, height));
+        }
+        STARTUP => switch("Iniciar com o Windows", config::starts_with_windows()),
+        NATIVE => switch("Usar o layout do MonitorVolume", !config.native_volume),
+        ACCENT => small_switch("Cor de destaque do Windows", config.accent),
+        SAME => small_switch("Mesmas cores em tudo", config.same_colors),
+        PRESET..SEARCH => swatch(canvas, area(x + 6.0, y + 6.0, 26.0, 26.0), COLORREF(PRESETS[id - PRESET])),
+        PREVIOUS_FACE | NEXT_FACE => {
+            let several = matches!(&ui.view, View::Font(picker) if picker.faces.len() > 1);
+            let arrow = if id == NEXT_FACE { "›" } else { "‹" };
+            text(canvas, arrow, 22.0, if several { WHITE } else { OFF }, CENTER, area(x, y - 2.0, width, height));
+        }
+        APPLY => {
+            fill(canvas, r, 12.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
+            text(canvas, "Aplicar", 13.0, rgb(BACKGROUND), CENTER, r);
+        }
+        CANCEL => text(canvas, "Cancelar", 13.0, GRAY, CENTER, r),
+        _ => text(canvas, "Restaurar padrão", 13.0, GRAY, CENTER, r),
+    }
+
+    if faded {
+        fade(canvas, r);
+    }
+    if has(ODS_FOCUS) && !has(ODS_NOFOCUSRECT) {
+        outline(canvas, r, 12.0, WHITE);
+    }
+}
+
+fn toggle(canvas: &Canvas, left: f32, top: f32, on: bool) {
+    fill(canvas, area(left, top, 40.0, 22.0), 11.0, if on { SELECTED } else { OFF });
+    fill(canvas, area(left + if on { 21.0 } else { 3.0 }, top + 3.0, 16.0, 16.0), 8.0, WHITE);
+}
+
+/// A round color sample.
+fn swatch(canvas: &Canvas, r: D2D_RECT_F, color: COLORREF) {
+    fill(canvas, r, f32::MAX, rgb(color));
+    // Keeps it visible when it has the color of the card.
+    canvas.color(WHITE, 0.2);
+    canvas.stroke(r.left, r.top, r.right - r.left, r.bottom - r.top, f32::MAX, 1.0);
+}
+
+fn paint_surface(canvas: &Canvas, ui: &Ui, id: usize, focused: bool) {
+    let r = bounds(id);
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    fill(canvas, r, 0.0, rgb(BACKGROUND));
+    // The thumb stays whole at the edges.
+    let thumb = |x: f32, y: f32, color| {
+        let left = (r.left + x * width - THUMB / 2.0).clamp(r.left, r.right - THUMB);
+        let top = (r.top + y * height - THUMB / 2.0).clamp(r.top, r.bottom - THUMB);
+        let r = area(left, top, THUMB, THUMB);
+        fill(canvas, r, f32::MAX, color);
+        canvas.color([0.0; 3], 0.35);
+        canvas.stroke(left, top, THUMB, THUMB, f32::MAX, 3.5);
+        outline(canvas, r, f32::MAX, WHITE);
+    };
+    let mut radius = 12.0;
+    match (id, &ui.view) {
+        (PAD, View::Color(_, color)) => {
+            _ = canvas.gradient(r, 0.0, false, &[(WHITE, 1.0), (hue_color(color.hue), 1.0)]);
+            _ = canvas.gradient(r, 0.0, true, &[([0.0; 3], 0.0), ([0.0; 3], 1.0)]);
+            // Rounds the corners from outside. Two rounded gradients would leave a light edge.
+            canvas.color(rgb(BACKGROUND), 1.0);
+            canvas.stroke(r.left - 6.0, r.top - 6.0, width + 12.0, height + 12.0, 18.0, 6.0);
+            thumb(color.saturation, 1.0 - color.value, color.rgb());
+        }
+        (HUE, View::Color(_, color)) => {
+            radius = height / 2.0;
+            let strip = area(r.left, r.top + 8.0, width, height - 16.0);
+            _ = canvas.gradient(strip, 6.0, false, &std::array::from_fn::<_, 7, _>(|i| (hue_color(i as f32 / 6.0), 1.0)));
+            thumb(color.hue, 0.5, hue_color(color.hue));
+        }
+        (LIST, View::Font(picker)) => {
+            fill(canvas, r, 12.0, rgb(CARD));
+            if picker.shown.is_empty() {
+                text(canvas, "Nenhuma fonte encontrada", 13.0, GRAY, CENTER, r);
+            }
+            for (i, &index) in picker.shown.iter().skip(picker.top).take(FontPicker::ROWS).enumerate() {
+                let family = &picker.families[index];
+                let top = r.top + LIST_PADDING + i as f32 * ROW;
+                let selected = picker.family == Some(index);
+                if selected {
+                    canvas.color(SELECTED, 0.18);
+                    canvas.fill(r.left + 8.0, top, width - 32.0, ROW, 8.0);
+                }
+                canvas.color(if selected { WHITE } else { mix_rgb(GRAY, WHITE, 0.5) }, 1.0);
+                let line = area(r.left + 20.0, top, width - 56.0, ROW);
+                _ = canvas.text(&family.name, &Font::regular(&family.name), 16.0, LEADING, line);
+            }
+            let (rows, count) = (FontPicker::ROWS as f32, picker.shown.len() as f32);
+            if count > rows {
+                let track = height - 2.0 * LIST_PADDING;
+                let bar = (track * rows / count).max(24.0);
+                let top = (track - bar) * picker.top as f32 / (count - rows);
+                fill(canvas, area(r.right - 14.0, r.top + LIST_PADDING + top, 4.0, bar), 2.0, OFF);
+            }
+        }
+        _ => {}
+    }
+    if focused {
+        outline(canvas, r, radius, WHITE);
+    }
+}
+
+/// Runs an action and tells the user if it failed.
+fn report(hwnd: HWND, result: Result<()>) {
+    if let Err(error) = result {
+        let text = HSTRING::from(format!("Não foi possível concluir.\n{}", error.message()));
+        unsafe { MessageBoxW(Some(hwnd), &text, w!("MonitorVolume"), MB_ICONERROR) };
+    }
+}
+
+fn command(hwnd: HWND, id: usize, code: u32) {
+    let picking = UI.with_borrow(|ui| matches!(ui.view, View::Color(..) | View::Font(_)));
+    let id = match (id, code) {
+        (HEX, EN_CHANGE) => {
+            let current = UI.with_borrow_mut(|ui| match ui.view {
+                View::Color(index, _) => Some(*ui.config.color(index)),
+                _ => None,
+            });
+            // Equal when the text only follows the mouse. Reading it back would lose the hue of grays.
+            if let Some(color) = parse_hex(&text_of(hwnd, HEX))
+                && current.is_some_and(|c| c != color)
+            {
+                edit_color(hwnd, |hsv| *hsv = Hsv::from_rgb(rgb(color)));
+            }
+            return;
+        }
+        (SEARCH, EN_CHANGE) => {
+            let search = text_of(hwnd, SEARCH);
+            return report(hwnd, edit_font(hwnd, |picker| {
+                picker.search(&search);
+                Ok(())
+            }));
+        }
+        (DISPLAY | LIQUID, EN_CHANGE) => return report(hwnd, edit_time(hwnd, id, false)),
+        (DISPLAY | LIQUID, EN_KILLFOCUS) => return report(hwnd, edit_time(hwnd, id, true)),
+        (HEX | SEARCH | DISPLAY | LIQUID, EN_SETFOCUS | EN_KILLFOCUS) => {
+            unsafe { _ = InvalidateRect(Some(hwnd), None, false) };
+            return;
+        }
+        (HEX | SEARCH | DISPLAY | LIQUID, _) => return,
+        // Enter acts on the focused button, as Space does. Elsewhere in a picker, it applies.
+        (1, _) => match unsafe { GetDlgCtrlID(GetFocus()) } as usize {
+            PAD | HUE | HEX | SEARCH | LIST => APPLY,
+            field @ (DISPLAY | LIQUID) => return report(hwnd, edit_time(hwnd, field, true)),
+            focused => focused,
+        },
+        // Esc leaves the picker, and then the panel.
+        (2, _) if picking => CANCEL,
+        (2, _) => {
+            unsafe { _ = DestroyWindow(hwnd) };
+            return;
+        }
+        (id, _) => id,
+    };
+    report(hwnd, click(hwnd, id));
+}
+
+extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut client = RECT::default();
+            _ = GetClientRect(hwnd, &mut client);
+            let focus = GetDlgCtrlID(GetFocus()) as usize;
+            _ = draw(hwnd, dc, client, |canvas, ui| paint_background(canvas, ui, focus));
+            _ = EndPaint(hwnd, &ps);
+        },
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_DRAWITEM => {
+            // Windows guarantees this pointer for WM_DRAWITEM.
+            let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            let id = item.CtlID as usize;
+            let rect = px_rect(bounds(id), unsafe { GetDpiForWindow(hwnd) });
+            _ = draw(hwnd, item.hDC, rect, |canvas, ui| paint_button(canvas, ui, id, item.itemState));
+            return LRESULT(1);
+        }
+        // We paint the whole button. Without this, Windows first fills it with light gray.
+        WM_CTLCOLORBTN => return LRESULT(unsafe { GetStockObject(NULL_BRUSH) }.0 as isize),
+        WM_CTLCOLOREDIT => unsafe {
+            let dc = HDC(wparam.0 as _);
+            SetTextColor(dc, COLORREF(0xFFFFFF));
+            SetBkColor(dc, CARD);
+            return LRESULT(CARD_BRUSH.with(|brush| brush.0 as isize));
+        },
+        WM_COMMAND => command(hwnd, wparam.0 & 0xFFFF, (wparam.0 >> 16) as u32),
+        WM_MOUSEWHEEL => {
+            let up = (wparam.0 >> 16) as i16 > 0;
+            report(hwnd, edit_font(hwnd, |picker| {
+                picker.scroll_to(if up { picker.top.saturating_sub(3) } else { picker.top + 3 });
+                Ok(())
+            }));
+        }
+        WM_LBUTTONDOWN => unsafe {
+            // The whole card of a text field takes the click, not only its text.
+            for input in FIELDS.into_iter().filter(|&id| UI.with_borrow(|ui| ui.view.has(id))) {
+                let r = px_rect(field(input), GetDpiForWindow(hwnd));
+                let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+                if (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) {
+                    _ = SetFocus(Some(control(hwnd, input)));
+                }
+            }
+        },
+        WM_SETCURSOR if (TAB..=APPLY).contains(&(unsafe { GetDlgCtrlID(HWND(wparam.0 as _)) } as usize)) => unsafe {
+            if FIELDS.contains(&(GetDlgCtrlID(HWND(wparam.0 as _)) as usize)) {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            SetCursor(LoadCursorW(None, IDC_HAND).ok());
+            return LRESULT(1);
+        },
+        WM_DPICHANGED => unsafe {
+            // Windows suggests the new position and size.
+            let r = &*(lparam.0 as *const RECT);
+            _ = SetWindowPos(
+                hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            place_controls(hwnd);
+            refresh(hwnd);
+        },
+        WM_INPUT => {
+            report(hwnd, detect(hwnd, lparam));
+            // Windows frees the input there.
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        }
+        // The accent color of Windows changed.
+        WM_DWMCOLORIZATIONCOLORCHANGED => refresh(hwnd),
+        WM_DESTROY => unsafe { PostQuitMessage(0) },
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+extern "system" fn surface_wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let id = unsafe { GetDlgCtrlID(hwnd) } as usize;
+    let panel = unsafe { GetParent(hwnd) }.unwrap_or_default();
+    match message {
+        WM_PAINT => unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let hidden = SendMessageW(hwnd, WM_QUERYUISTATE, None, None).0 as u32 & UISF_HIDEFOCUS != 0;
+            let focused = GetFocus() == hwnd && !hidden;
+            let rect = px_rect(bounds(id), GetDpiForWindow(hwnd));
+            _ = draw(panel, dc, rect, |canvas, ui| paint_surface(canvas, ui, id, focused));
+            _ = EndPaint(hwnd, &ps);
+        },
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_GETDLGCODE => return LRESULT(DLGC_WANTARROWS as isize),
+        WM_SETFOCUS | WM_KILLFOCUS => unsafe { _ = InvalidateRect(Some(hwnd), None, false) },
+        WM_KEYDOWN => report(panel, key(panel, id, VIRTUAL_KEY(wparam.0 as u16))),
+        WM_LBUTTONDOWN | WM_MOUSEMOVE => unsafe {
+            let first = message == WM_LBUTTONDOWN;
+            if first {
+                _ = SetFocus(Some(hwnd));
+                SetCapture(hwnd);
+            }
+            if GetCapture() == hwnd {
+                let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+                let (x, y) = (lparam.0 as i16 as f32 / scale, (lparam.0 >> 16) as i16 as f32 / scale);
+                report(panel, point(panel, id, x, y, first));
+            }
+        },
+        WM_LBUTTONUP => unsafe { _ = ReleaseCapture() },
+        _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+    LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_is_in_rgb_order() {
+        assert_eq!(hex(COLORREF(0x3D6BFF)), "#FF6B3D");
+        assert_eq!(parse_hex("#FF6B3D"), Some(COLORREF(0x3D6BFF)));
+        assert_eq!(parse_hex(" ff6b3d "), Some(COLORREF(0x3D6BFF)));
+        assert!(["", "#FFF", "#GGGGGG", "+12345", "#1234567"].iter().all(|t| parse_hex(t).is_none()));
+    }
+
+    #[test]
+    fn colors_belong_to_their_tab() {
+        let tab_of = |index| tab(&View::Color(index, Hsv::from_rgb(WHITE)));
+        assert_eq!([0, 3, 4, 6, 7, 15].map(tab_of), [0, 0, 1, 1, 2, 4]);
+        assert_eq!((color_name(3), color_name(7), color_name(15)), ("Texto", "Ativo", "Texto"));
+    }
+
+    #[test]
+    fn controls_fit_and_do_not_overlap() {
+        let color = View::Color(0, Hsv::from_rgb(WHITE));
+        let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
+        for view in [View::Main, View::Lock(0), View::Lock(locks::FN), View::Time, color, font] {
+            let all: Vec<_> = (TAB..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
+            for (i, a) in all.iter().enumerate() {
+                assert!(a.left >= LEFT && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);
+                for b in &all[i + 1..] {
+                    // The tabs touch, give or take the rounding of f32.
+                    assert!(a.right <= b.left + 0.01 || b.right <= a.left + 0.01 || a.bottom <= b.top || b.bottom <= a.top);
+                }
+            }
+        }
+    }
+}
