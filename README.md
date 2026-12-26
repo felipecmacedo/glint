@@ -1,8 +1,8 @@
-# MonitorVolume
+# Glint
 
 Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
 
-![Painel de configurações do MonitorVolume](docs/painel.png)
+![Painel de configurações do Glint](docs/painel.png)
 
 ## Recursos
 
@@ -20,7 +20,7 @@ Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele sub
 
 Requer Windows 10 ou 11 de 64 bits.
 
-Execute o instalador `MonitorVolume-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
+Execute o instalador `Glint-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
 
 ## Como usar
 
@@ -51,13 +51,14 @@ Depois, na pasta do projeto:
 cargo build --release
 ```
 
-O programa fica em `target\x86_64-pc-windows-gnullvm\release\monitor-volume.exe`. Para rodar os testes, use `cargo test`.
+O programa fica em `target\x86_64-pc-windows-gnullvm\release\glint.exe`. Para rodar os testes, use `cargo test`.
 
 ### Gerar o instalador
 
-Com o [Inno Setup 6](https://jrsoftware.org/isinfo.php) instalado, compile o programa e execute:
+Com o [Inno Setup 6](https://jrsoftware.org/isinfo.php) instalado, execute os dois comandos. O primeiro compila sem gravar no programa o caminho da sua pasta de usuário:
 
 ```powershell
+cargo build --release --config "target.x86_64-pc-windows-gnullvm.rustflags=['--remap-path-prefix=$env:USERPROFILE=~']"
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\setup.iss
 ```
 

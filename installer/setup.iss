@@ -1,17 +1,17 @@
 ; Build: cargo build --release, then ISCC.exe installer\setup.iss. The result goes to dist\.
 #define Version ReadIni(SourcePath + "..\Cargo.toml", "package", "version")
-#define Exe "monitor-volume.exe"
+#define Exe "glint.exe"
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 
 [Setup]
-AppId={{7B0E3C52-5D0A-4C0E-9E57-3A1F6C2D8B41}
-AppName=MonitorVolume
+AppId={{0C91B181-829D-4C8F-9C9D-929B813907C8}
+AppName=Glint
 AppVersion={#Version}
-AppVerName=MonitorVolume {#Version}
+AppVerName=Glint {#Version}
 VersionInfoVersion={#Version}
 ; Only for the current user, so it does not ask for an administrator.
 PrivilegesRequired=lowest
-DefaultDirName={autopf}\MonitorVolume
+DefaultDirName={autopf}\Glint
 DisableProgramGroupPage=yes
 MinVersion=10.0
 ArchitecturesAllowed=x64compatible
@@ -22,7 +22,7 @@ SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\icon.ico
 WizardStyle=modern
 OutputDir=..\dist
-OutputBaseFilename=MonitorVolume-Setup-{#Version}
+OutputBaseFilename=Glint-Setup-{#Version}
 
 [Languages]
 Name: "ptbr"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
@@ -32,23 +32,23 @@ Source: "..\target\x86_64-pc-windows-gnullvm\release\{#Exe}"; DestDir: "{app}"; 
 Source: "icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\MonitorVolume"; Filename: "{app}\{#Exe}"; IconFilename: "{app}\icon.ico"
+Name: "{autoprograms}\Glint"; Filename: "{app}\{#Exe}"; IconFilename: "{app}\icon.ico"
 
 [Registry]
 ; The panel turns this on. If it is on already, point it at the installed copy.
-Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "MonitorVolume"; ValueData: """{app}\{#Exe}"""; Check: StartsWithWindows
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "Glint"; ValueData: """{app}\{#Exe}"""; Check: StartsWithWindows
 ; What the program writes, removed with it.
-Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "MonitorVolume"; Flags: dontcreatekey uninsdeletevalue
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "MonitorVolume"; Flags: dontcreatekey uninsdeletevalue
-Root: HKCU; Subkey: "Software\MonitorVolume"; ValueType: none; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "Glint"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: none; ValueName: "Glint"; Flags: dontcreatekey uninsdeletevalue
+Root: HKCU; Subkey: "Software\Glint"; ValueType: none; Flags: dontcreatekey uninsdeletekey
 
 [Run]
-Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,MonitorVolume}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,Glint}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function StartsWithWindows: Boolean;
 begin
-  Result := RegValueExists(HKCU, '{#RunKey}', 'MonitorVolume');
+  Result := RegValueExists(HKCU, '{#RunKey}', 'Glint');
 end;
 
 { The program can take a few seconds to end after its window closes. }
@@ -84,8 +84,8 @@ end;
 
 procedure CloseProgram;
 begin
-  CloseWindowOf('MonitorVolumeOsd');
-  CloseWindowOf('MonitorVolumePanel');
+  CloseWindowOf('GlintOsd');
+  CloseWindowOf('GlintPanel');
   WaitUntilFree(ExpandConstant('{app}\{#Exe}'));
 end;
 

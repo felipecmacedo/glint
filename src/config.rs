@@ -7,12 +7,12 @@ use windows::{
     core::*,
 };
 
-const KEY: PCWSTR = w!("Software\\MonitorVolume");
+const KEY: PCWSTR = w!("Software\\Glint");
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager records the startup apps that the user turned off.
 const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
-const RUN_NAME: PCWSTR = w!("MonitorVolume");
+const RUN_NAME: PCWSTR = w!("Glint");
 
 /// The display of one lock key.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn config_round_trips_and_rejects_bad_values() {
-        let key = w!("Software\\MonitorVolumeTest");
+        let key = w!("Software\\GlintTest");
         let mut config = Config { layout: 3, accent: true, native_volume: true, same_colors: true, fn_key: 7, display_ms: 3000, liquid_ms: 0, ..Default::default() };
         config.locks[1] = Lock { enabled: false, style: 1, colors: [5, 6, 7].map(COLORREF) };
         assert_eq!(*config.color(4 + 3 + 2), COLORREF(7));

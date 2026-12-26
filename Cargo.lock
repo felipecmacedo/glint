@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "monitor-volume"
-version = "0.4.0"
+name = "glint"
+version = "0.5.0"
 dependencies = [
  "windows",
  "windows-core",

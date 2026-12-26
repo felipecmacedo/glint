@@ -23,9 +23,9 @@ use windows::{
     core::*,
 };
 
-const CLASS: PCWSTR = w!("MonitorVolumePanel");
+const CLASS: PCWSTR = w!("GlintPanel");
 /// For the controls that are not buttons: the color areas and the font list.
-const SURFACE_CLASS: PCWSTR = w!("MonitorVolumeSurface");
+const SURFACE_CLASS: PCWSTR = w!("GlintSurface");
 
 // Sizes in 96-dpi pixels.
 const WIDTH: f32 = 620.0;
@@ -206,7 +206,7 @@ fn caption(id: usize, ui: &Ui) -> String {
             format!("{}{selected}", tab_name(id - TAB))
         }
         (SAME, _) => on_off("Mesmas cores no volume e em todas as teclas", config.same_colors),
-        (NATIVE, _) => on_off("Usar o layout do MonitorVolume", !config.native_volume),
+        (NATIVE, _) => on_off("Usar o layout do Glint", !config.native_volume),
         (ENABLED, View::Lock(i)) => {
             on_off(&format!("Mostrar o {}", locks::NAMES[*i]), config.locks[*i].enabled)
         }
@@ -341,7 +341,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
         let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
         let work = info.rcWork;
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0), CLASS, w!("MonitorVolume"), STYLE,
+            WINDOW_EX_STYLE(0), CLASS, w!("Glint"), STYLE,
             (work.left + work.right - width) / 2, work.top.max((work.top + work.bottom - height) / 2),
             width, height, None, None, Some(instance), None,
         )?;
@@ -953,7 +953,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             text(canvas, "Alterar", 13.0, GRAY, TRAILING, area(x, y, width - 16.0, height));
         }
         STARTUP => switch("Iniciar com o Windows", config::starts_with_windows()),
-        NATIVE => switch("Usar o layout do MonitorVolume", !config.native_volume),
+        NATIVE => switch("Usar o layout do Glint", !config.native_volume),
         ACCENT => small_switch("Cor de destaque do Windows", config.accent),
         SAME => small_switch("Mesmas cores em tudo", config.same_colors),
         PRESET..SEARCH => swatch(canvas, area(x + 6.0, y + 6.0, 26.0, 26.0), COLORREF(PRESETS[id - PRESET])),
@@ -1057,7 +1057,7 @@ fn paint_surface(canvas: &Canvas, ui: &Ui, id: usize, focused: bool) {
 fn report(hwnd: HWND, result: Result<()>) {
     if let Err(error) = result {
         let text = HSTRING::from(format!("Não foi possível concluir.\n{}", error.message()));
-        unsafe { MessageBoxW(Some(hwnd), &text, w!("MonitorVolume"), MB_ICONERROR) };
+        unsafe { MessageBoxW(Some(hwnd), &text, w!("Glint"), MB_ICONERROR) };
     }
 }
 

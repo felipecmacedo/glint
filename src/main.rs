@@ -211,7 +211,7 @@ fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
             hIcon: ICON.get(),
             ..Default::default()
         };
-        for (to, from) in data.szTip.iter_mut().zip("MonitorVolume".encode_utf16()) {
+        for (to, from) in data.szTip.iter_mut().zip("Glint".encode_utf16()) {
             *to = from;
         }
         _ = Shell_NotifyIconW(action, &data);
@@ -289,7 +289,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
 fn main() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        let class = w!("MonitorVolumeOsd");
+        let class = w!("GlintOsd");
         if let Ok(running) = FindWindowW(class, None) {
             return panel::run(running);
         }
@@ -306,7 +306,7 @@ fn main() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE
                 | WS_EX_TOOLWINDOW,
-            class, w!("MonitorVolume"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
+            class, w!("Glint"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
         )?;
         ENDPOINT.set(open_endpoint(hwnd).ok());
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
