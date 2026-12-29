@@ -1,6 +1,6 @@
 //! User settings, kept in the registry, and starting with Windows.
 
-use crate::{canvas::*, layout::{LAYOUTS, LOCK_STYLES}};
+use crate::{canvas::*, layout::{BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES}};
 use std::ops::RangeInclusive;
 use windows::{
     Win32::{Foundation::*, Graphics::Gdi::LOGFONTW, System::Registry::*},
@@ -24,6 +24,16 @@ pub struct Lock {
     pub colors: [COLORREF; 3],
 }
 
+/// The display of the screen brightness.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Brightness {
+    pub enabled: bool,
+    /// Index in `BRIGHTNESS_LAYOUTS`.
+    pub layout: usize,
+    /// As in `Config::colors`.
+    pub colors: [COLORREF; 4],
+}
+
 const LOCK_VALUES: [PCWSTR; 4] = [w!("CapsLock"), w!("NumLock"), w!("ScrollLock"), w!("FnLock")];
 const FN_ON: PCWSTR = w!("FnOn");
 
@@ -39,8 +49,9 @@ pub struct Config {
     pub liquid_ms: u32,
     /// Leaves the volume to the display of Windows.
     pub native_volume: bool,
+    pub brightness: Brightness,
     pub locks: [Lock; 4],
-    /// Whether the lock keys take the colors of the volume instead of their own.
+    /// Whether the brightness and the lock keys take the colors of the volume instead of their own.
     pub same_colors: bool,
     /// What the keyboard sends for Fn Lock, or 0 if unknown. See `locks::unknown_key`.
     pub fn_key: u32,
@@ -63,7 +74,8 @@ impl Default for Config {
         // Fn Lock starts to work once its key is known.
         let locks = [lock, lock, lock, Lock { enabled: false, ..lock }];
         Config {
-            display_ms: 1500, liquid_ms: 800, native_volume: false, locks, same_colors: false, fn_key: 0, layout: 0,
+            display_ms: 1500, liquid_ms: 800, native_volume: false,
+            brightness: Brightness { enabled: true, layout: 0, colors }, locks, same_colors: false, fn_key: 0, layout: 0,
             accent: false, colors, font,
         }
     }
@@ -93,11 +105,23 @@ impl Config {
         lock
     }
 
-    /// Each color that the user can edit: those of the volume, and then those of each lock key.
+    pub fn shown_brightness(&self) -> [COLORREF; 4] {
+        if self.same_colors { self.shown_colors() } else { self.brightness.colors }
+    }
+
+    /// Ends `same_colors`, with each color as it is on screen.
+    pub fn separate_colors(&mut self) {
+        self.brightness.colors = self.shown_brightness();
+        self.locks = std::array::from_fn(|i| self.shown_lock(i));
+        self.same_colors = false;
+    }
+
+    /// Each color that the user can edit: those of the volume, of the brightness, and of each lock key.
     pub fn color(&mut self, index: usize) -> &mut COLORREF {
-        match index.checked_sub(self.colors.len()) {
-            None => &mut self.colors[index],
-            Some(index) => &mut self.locks[index / 3].colors[index % 3],
+        match index {
+            0..4 => &mut self.colors[index],
+            4..8 => &mut self.brightness.colors[index - 4],
+            _ => &mut self.locks[(index - 8) / 3].colors[(index - 8) % 3],
         }
     }
 
@@ -130,6 +154,12 @@ impl Config {
             *time = read(key, name, RRF_RT_REG_DWORD).filter(|ms| range.contains(ms)).unwrap_or(*time);
         }
         config.fn_key = read(key, w!("FnKey"), RRF_RT_REG_DWORD).unwrap_or(0);
+        if let Some([enabled, layout, colors @ ..]) = read::<[u32; 6]>(key, w!("Brightness"), RRF_RT_REG_BINARY)
+            && (layout as usize) < BRIGHTNESS_LAYOUTS.len()
+        {
+            let colors = colors.map(|c| COLORREF(c & 0xFFFFFF));
+            config.brightness = Brightness { enabled: enabled == 1, layout: layout as usize, colors };
+        }
         for (lock, name) in config.locks.iter_mut().zip(LOCK_VALUES) {
             if let Some([enabled, style, colors @ ..]) = read::<[u32; 5]>(key, name, RRF_RT_REG_BINARY)
                 && (style as usize) < LOCK_STYLES.len()
@@ -151,6 +181,10 @@ impl Config {
         write(key, w!("FnKey"), REG_DWORD, &self.fn_key)?;
         write(key, w!("DisplayMs"), REG_DWORD, &self.display_ms)?;
         write(key, w!("LiquidMs"), REG_DWORD, &self.liquid_ms)?;
+        let Brightness { enabled, layout, colors } = self.brightness;
+        let [start, end, background, text] = colors.map(|c| c.0);
+        let brightness = [enabled as u32, layout as u32, start, end, background, text];
+        write(key, w!("Brightness"), REG_BINARY, &brightness)?;
         for (lock, name) in self.locks.iter().zip(LOCK_VALUES) {
             let [on, background, text] = lock.colors.map(|c| c.0);
             write(key, name, REG_BINARY, &[lock.enabled as u32, lock.style as u32, on, background, text])?;
@@ -246,6 +280,9 @@ mod tests {
         assert_eq!(config.shown_lock(1), config.locks[1]);
         config.same_colors = true;
         assert_eq!(config.shown_lock(1), Lock { colors: [2, 3, 4].map(COLORREF), ..config.locks[1] });
+        assert_eq!(config.shown_brightness(), config.colors);
+        config.separate_colors();
+        assert_eq!((config.brightness.colors, config.locks[3].colors[0]), (config.colors, COLORREF(2)));
     }
 
     #[test]
@@ -253,7 +290,8 @@ mod tests {
         let key = w!("Software\\GlintTest");
         let mut config = Config { layout: 3, accent: true, native_volume: true, same_colors: true, fn_key: 7, display_ms: 3000, liquid_ms: 0, ..Default::default() };
         config.locks[1] = Lock { enabled: false, style: 1, colors: [5, 6, 7].map(COLORREF) };
-        assert_eq!(*config.color(4 + 3 + 2), COLORREF(7));
+        config.brightness = Brightness { enabled: false, layout: 5, colors: [8, 9, 10, 11].map(COLORREF) };
+        assert_eq!((*config.color(4 + 4 + 3 + 2), *config.color(4 + 1)), (COLORREF(7), COLORREF(9)));
         config.colors[1] = COLORREF(0x123456);
         config.save_to(key).unwrap();
         assert_eq!(Config::load_from(key), config);
@@ -261,9 +299,11 @@ mod tests {
         write(key, w!("Layout"), REG_DWORD, &99u32).unwrap();
         write(key, w!("Font"), REG_BINARY, &[1u8; 5]).unwrap();
         write(key, w!("DisplayMs"), REG_DWORD, &50u32).unwrap();
+        write(key, w!("Brightness"), REG_BINARY, &[1u32, 6, 0, 0, 0, 0]).unwrap();
         write(key, w!("NumLock"), REG_BINARY, &[1u32, 99, 0, 0, 0]).unwrap();
         let loaded = Config::load_from(key);
         assert_eq!(loaded.locks[1], Config::default().locks[1]);
+        assert_eq!(loaded.brightness, Config::default().brightness);
         assert_eq!((loaded.display_ms, loaded.liquid_ms), (1500, 0));
         assert_eq!((loaded.layout, loaded.font), (0, Config::default().font));
         unsafe { _ = RegDeleteKeyW(HKEY_CURRENT_USER, key) };

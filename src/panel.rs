@@ -5,12 +5,13 @@
 //! window with a title bar. That memory goes away when the panel closes.
 
 use crate::{
-    ICON, WM_CONFIG,
+    ICON, WM_CONFIG, WM_UPDATE,
     canvas::*,
     config::{self, Config, DISPLAY_MS, LIQUID_MS},
-    layout::{self, LAYOUTS, LOCK_STYLES, State},
+    layout::{self, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, State},
     locks,
     picker::*,
+    update::{self, Version},
 };
 use std::{cell::{Cell, RefCell}, ops::RangeInclusive};
 use windows::{
@@ -18,7 +19,7 @@ use windows::{
         Foundation::*,
         Graphics::{Direct2D::Common::D2D_RECT_F, DirectWrite::*, Dwm::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
     },
     core::*,
 };
@@ -54,17 +55,28 @@ const LEADING: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 const TRAILING: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_TRAILING;
 
+const AUTHOR: &str = "Felipe Cimardi Macedo";
+
 const COLOR_NAMES: [&str; 4] = ["Início do nível", "Fim do nível", "Fundo", "Texto"];
 const LOCK_COLOR_NAMES: [&str; 3] = ["Ativo", "Fundo", "Texto"];
+/// As in `Config::color`.
+const FIRST_LOCK_COLOR: usize = 2 * COLOR_NAMES.len();
 const PRESETS: [u32; 12] = [
     0xC7E8FF, 0x47B3FF, 0x3D6BFF, 0x5A38F2, 0xC76BE8, 0xFF7B9B, 0xFF8D4D, 0xE0C638, 0xA0D93D, 0x5AE0B5,
     0xFFFFFF, 0x120F0E,
 ];
 
+// The tabs, from left to right.
+pub const VOLUME_TAB: usize = 0;
+pub const BRIGHTNESS_TAB: usize = 1;
+pub const FIRST_LOCK_TAB: usize = 2;
+pub const TIME_TAB: usize = FIRST_LOCK_TAB + locks::NAMES.len();
+const ABOUT_TAB: usize = TIME_TAB + 1;
+
 // Control ids. 1 and 2 are Enter and Esc.
 const TAB: usize = 100;
-const TIME_TAB: usize = 1 + locks::NAMES.len();
-const NATIVE: usize = TAB + TIME_TAB + 1;
+
+const NATIVE: usize = TAB + ABOUT_TAB + 1;
 const LAYOUT: usize = NATIVE + 1;
 const ACCENT: usize = LAYOUT + LAYOUTS.len();
 const SAME: usize = ACCENT + 1;
@@ -78,7 +90,9 @@ const LOCK_COLOR: usize = LOCK_STYLE + LOCK_STYLES.len();
 const DETECT: usize = LOCK_COLOR + LOCK_COLOR_NAMES.len();
 const DISPLAY: usize = DETECT + 1;
 const LIQUID: usize = DISPLAY + 1;
-const PAD: usize = LIQUID + 1;
+const INSTALL: usize = LIQUID + 1;
+const LINK: usize = INSTALL + 1;
+const PAD: usize = LINK + 1;
 const HUE: usize = PAD + 1;
 const HEX: usize = HUE + 1;
 const PRESET: usize = HEX + 1;
@@ -93,12 +107,22 @@ const FIELDS: [usize; 4] = [DISPLAY, LIQUID, HEX, SEARCH];
 
 enum View {
     Main,
+    Brightness,
     /// The settings of the lock key with this index.
     Lock(usize),
     Time,
+    About,
     /// Edits the color with this index, as in `Config::color`.
     Color(usize, Hsv),
     Font(FontPicker),
+}
+
+enum Update {
+    /// Also while it is not known whether there is one.
+    None,
+    Available(Version),
+    Installing(Version),
+    Failed(Version),
 }
 
 struct Ui {
@@ -107,13 +131,30 @@ struct Ui {
     config: Config,
     /// Waits for the user to press Fn Lock.
     detecting: bool,
+    update: Update,
+}
+
+impl Ui {
+    fn latest(&self) -> Option<Version> {
+        match self.update {
+            Update::None => None,
+            Update::Available(version) | Update::Installing(version) | Update::Failed(version) => Some(version),
+        }
+    }
+
+    fn shows(&self, id: usize) -> bool {
+        let install = matches!(self.update, Update::Available(_) | Update::Failed(_));
+        self.view.has(id) && (id != INSTALL || install)
+    }
 }
 
 thread_local! {
     static OSD_WINDOW: Cell<HWND> = Cell::default();
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
     // Never borrow it across a call that sends messages: those come back to this window.
-    static UI: RefCell<Ui> = RefCell::new(Ui { view: View::Main, config: Config::load(), detecting: false });
+    static UI: RefCell<Ui> = RefCell::new(Ui {
+        view: View::Main, config: Config::load(), detecting: false, update: Update::None,
+    });
     static EDIT_FONT: Cell<HFONT> = Cell::default();
     static CARD_BRUSH: HBRUSH = unsafe { CreateSolidBrush(CARD) };
     static DRAGS_SCROLLBAR: Cell<bool> = const { Cell::new(false) };
@@ -132,28 +173,31 @@ fn bounds(id: usize) -> D2D_RECT_F {
         }
         LAYOUT..ACCENT => {
             let (column, row) = ((id - LAYOUT) % 3, (id - LAYOUT) / 3);
-            third(column, 128.0 + row as f32 * (120.0 + GAP), 120.0)
+            third(column, 128.0 + row as f32 * (112.0 + GAP), 112.0)
         }
-        ACCENT => area(LEFT + CONTENT - 444.0, 390.0, 232.0, 32.0),
-        SAME => area(LEFT + CONTENT - 200.0, 390.0, 200.0, 32.0),
+        ACCENT => area(LEFT + CONTENT - 444.0, 374.0, 232.0, 32.0),
+        SAME => area(LEFT + CONTENT - 200.0, 374.0, 200.0, 32.0),
         COLOR..FONT => {
             let width = (CONTENT - 3.0 * GAP) / 4.0;
-            area(LEFT + (id - COLOR) as f32 * (width + GAP), 428.0, width, 60.0)
+            area(LEFT + (id - COLOR) as f32 * (width + GAP), 412.0, width, 60.0)
         }
-        FONT => area(LEFT, 536.0, CONTENT, 52.0),
+        FONT => area(LEFT, 520.0, CONTENT, 52.0),
         STARTUP | RESET => {
             let width = (CONTENT - GAP) / 2.0;
-            area(LEFT + (id - STARTUP) as f32 * (width + GAP), 600.0, width, 52.0)
+            area(LEFT + (id - STARTUP) as f32 * (width + GAP), 584.0, width, 52.0)
         }
 
-        LOCK_STYLE..LOCK_COLOR => third(id - LOCK_STYLE, 260.0, 120.0),
-        LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 428.0, 60.0),
-        DETECT => area(LEFT, 508.0, CONTENT, 52.0),
+        LOCK_STYLE..LOCK_COLOR => third(id - LOCK_STYLE, 260.0, 112.0),
+        LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 412.0, 60.0),
+        DETECT => area(LEFT, 492.0, CONTENT, 52.0),
 
         DISPLAY | LIQUID => {
             let r = field(id);
             area(r.left + 12.0, r.top + 10.0, 52.0, 20.0)
         }
+
+        LINK => area(LEFT, 304.0, CONTENT, 52.0),
+        INSTALL => area(LEFT + CONTENT - 96.0, 643.0, 96.0, 26.0),
 
         PAD => area(LEFT, PICKER_TOP, PAD_WIDTH, 276.0),
         HUE => area(LEFT, 520.0, PAD_WIDTH, 28.0),
@@ -184,12 +228,20 @@ fn field(id: usize) -> D2D_RECT_F {
 
 impl View {
     fn has(&self, id: usize) -> bool {
+        if id == INSTALL {
+            // Below every tab, but not below the pickers.
+            return self.has(TAB);
+        }
         match self {
             View::Main => id <= RESET,
+            View::Brightness => {
+                id < NATIVE || (LAYOUT..ACCENT).contains(&id) || (SAME..FONT).contains(&id) || id == ENABLED
+            }
             View::Lock(lock) => {
                 id < NATIVE || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
             }
             View::Time => id < NATIVE || [DISPLAY, LIQUID].contains(&id),
+            View::About => id < NATIVE || id == LINK,
             View::Color(..) => (PAD..SEARCH).contains(&id) || id >= CANCEL,
             View::Font(_) => id >= SEARCH,
         }
@@ -205,7 +257,8 @@ fn caption(id: usize, ui: &Ui) -> String {
             let selected = if id - TAB == tab(view) { ", selecionado" } else { "" };
             format!("{}{selected}", tab_name(id - TAB))
         }
-        (SAME, _) => on_off("Mesmas cores no volume e em todas as teclas", config.same_colors),
+        (SAME, _) => on_off("Mesmas cores no volume, no brilho e em todas as teclas", config.same_colors),
+        (ENABLED, View::Brightness) => on_off("Mostrar o brilho", config.brightness.enabled),
         (NATIVE, _) => on_off("Usar o layout do Glint", !config.native_volume),
         (ENABLED, View::Lock(i)) => {
             on_off(&format!("Mostrar o {}", locks::NAMES[*i]), config.locks[*i].enabled)
@@ -219,14 +272,15 @@ fn caption(id: usize, ui: &Ui) -> String {
             format!("Cor: {}, {}", LOCK_COLOR_NAMES[color], hex(config.shown_lock(*i).colors[color]))
         }
         (DETECT, View::Lock(_)) => format!("Tecla Fn Lock, {}", detection(ui)),
-        (LAYOUT..ACCENT, _) => {
-            let selected = if id - LAYOUT == config.layout { ", selecionado" } else { "" };
-            format!("Layout {}{selected}", LAYOUTS[id - LAYOUT].name)
+        (LAYOUT..ACCENT, view) => {
+            let (layouts, chosen, _) = design(config, tab(view));
+            let selected = if id - LAYOUT == chosen { ", selecionado" } else { "" };
+            format!("Layout {}{selected}", layouts[id - LAYOUT].name)
         }
         (ACCENT, _) if config.accent => "Usar a cor de destaque do Windows, ligado".into(),
         (ACCENT, _) => "Usar a cor de destaque do Windows, desligado".into(),
-        (COLOR..FONT, _) => {
-            format!("Cor: {}, {}", COLOR_NAMES[id - COLOR], hex(config.shown_colors()[id - COLOR]))
+        (COLOR..FONT, view) => {
+            format!("Cor: {}, {}", COLOR_NAMES[id - COLOR], hex(design(config, tab(view)).2[id - COLOR]))
         }
         (FONT, _) => format!("Fonte: {}", font_name(config)),
         (STARTUP, _) if config::starts_with_windows() => "Iniciar com o Windows, ligado".into(),
@@ -237,6 +291,12 @@ fn caption(id: usize, ui: &Ui) -> String {
         }
         (HUE, View::Color(_, c)) => format!("Matiz {:.0} graus", c.hue * 360.0),
 
+        (INSTALL, _) => "Instalar a nova versão".into(),
+        // Only this text reaches a screen reader, so it has the whole tab.
+        (LINK, _) => {
+            let version = update::name(update::current());
+            format!("Glint {version}, de {AUTHOR}. Abrir o repositório, github.com/{}", update::REPOSITORY)
+        }
         (HEX | SEARCH, _) => String::new(),
         (PRESET..SEARCH, _) => format!("Sugestão {}", hex(COLORREF(PRESETS[id - PRESET]))),
         (LIST, View::Font(p)) => format!("Fontes, {}", p.family.map_or("nenhuma", |i| &p.families[i].name)),
@@ -250,26 +310,43 @@ fn caption(id: usize, ui: &Ui) -> String {
 
 fn tab_name(tab: usize) -> &'static str {
     match tab {
-        0 => "Volume",
+        VOLUME_TAB => "Volume",
+        BRIGHTNESS_TAB => "Brilho",
         TIME_TAB => "Tempo",
-        _ => locks::NAMES[tab - 1],
+        ABOUT_TAB => "Sobre",
+        _ => locks::NAMES[tab - FIRST_LOCK_TAB],
     }
 }
 
-/// The tab that a view belongs to: 0 for the volume, 1 + the index of a lock key, or `TIME_TAB`.
+/// The layouts to choose from in the tab of the brightness or else of the volume,
+/// the index of the chosen one, and the colors to draw it with.
+fn design(config: &Config, tab: usize) -> (&'static [Layout; 6], usize, [COLORREF; 4]) {
+    if tab == BRIGHTNESS_TAB {
+        (&BRIGHTNESS_LAYOUTS, config.brightness.layout, config.shown_brightness())
+    } else {
+        (&LAYOUTS, config.layout, config.shown_colors())
+    }
+}
+
+/// The tab that a view belongs to.
 fn tab(view: &View) -> usize {
     match view {
-        View::Main | View::Font(_) => 0,
-        View::Lock(lock) => lock + 1,
+        View::Main | View::Font(_) => VOLUME_TAB,
+        View::Brightness => BRIGHTNESS_TAB,
+        View::Lock(lock) => FIRST_LOCK_TAB + lock,
         View::Time => TIME_TAB,
-        // After the volume colors, each lock key has three.
-        View::Color(index, _) => index.checked_sub(COLOR_NAMES.len()).map_or(0, |i| i / 3 + 1),
+        View::About => ABOUT_TAB,
+        // The volume and the brightness have four colors, and each lock key has three.
+        View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
+            None => index / COLOR_NAMES.len(),
+            Some(index) => FIRST_LOCK_TAB + index / 3,
+        },
     }
 }
 
 fn color_name(index: usize) -> &'static str {
-    match index.checked_sub(COLOR_NAMES.len()) {
-        None => COLOR_NAMES[index],
+    match index.checked_sub(FIRST_LOCK_COLOR) {
+        None => COLOR_NAMES[index % COLOR_NAMES.len()],
         Some(index) => LOCK_COLOR_NAMES[index % 3],
     }
 }
@@ -372,6 +449,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
         _ = ShowWindow(hwnd, SW_SHOW);
         _ = SetForegroundWindow(hwnd);
         open_view(hwnd, View::Main, LAYOUT + Config::load().layout);
+        update::look(hwnd, false);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -444,7 +522,7 @@ fn open_view(hwnd: HWND, view: View, focus: usize) {
     CANVAS.set(None);
     unsafe {
         _ = SetWindowTextW(control(hwnd, SEARCH), w!(""));
-        let shown = |id| UI.with_borrow(|ui| ui.view.has(id));
+        let shown = |id| UI.with_borrow(|ui| ui.shows(id));
         // Show first and hide last, so that the focus always has somewhere to be.
         for id in (TAB..=APPLY).filter(|&id| shown(id)) {
             _ = ShowWindow(control(hwnd, id), SW_SHOWNA);
@@ -560,36 +638,67 @@ fn edit_font(hwnd: HWND, change: impl FnOnce(&mut FontPicker) -> Result<()>) -> 
     result
 }
 
+fn set_update(hwnd: HWND, update: Update) {
+    let (tab, shown) = UI.with_borrow_mut(|ui| {
+        ui.update = update;
+        (tab(&ui.view), ui.shows(INSTALL))
+    });
+    unsafe {
+        let button = control(hwnd, INSTALL);
+        if !shown && GetFocus() == button {
+            _ = SetFocus(Some(control(hwnd, TAB + tab)));
+        }
+        _ = ShowWindow(button, if shown { SW_SHOWNA } else { SW_HIDE });
+    }
+    refresh(hwnd);
+}
+
+/// The view that a tab opens.
+fn tab_view(tab: usize) -> View {
+    match tab {
+        VOLUME_TAB => View::Main,
+        BRIGHTNESS_TAB => View::Brightness,
+        TIME_TAB => View::Time,
+        ABOUT_TAB => View::About,
+        _ => View::Lock(tab - FIRST_LOCK_TAB),
+    }
+}
+
+/// Opens the picker for a color that `Config::same_colors` can replace.
+/// Choosing one of those separates them all, starting from what was on screen.
+fn open_own_color(hwnd: HWND, mut config: Config, index: usize) {
+    if config.same_colors {
+        config.separate_colors();
+    }
+    open_view(hwnd, View::Color(index, Hsv::from_rgb(rgb(*config.color(index)))), PAD);
+    UI.with_borrow_mut(|ui| ui.config = config);
+    refresh(hwnd);
+}
+
 fn click(hwnd: HWND, id: usize) -> Result<()> {
     let mut config = UI.with_borrow(|ui| ui.config);
     let current = UI.with_borrow(|ui| tab(&ui.view));
     match id {
         TAB..NATIVE => {
-            let view = match id - TAB {
-                0 => View::Main,
-                TIME_TAB => View::Time,
-                tab => View::Lock(tab - 1),
-            };
-            open_view(hwnd, view, id);
+            open_view(hwnd, tab_view(id - TAB), id);
             return Ok(());
         }
         NATIVE => config.native_volume = !config.native_volume,
         SAME => config.same_colors = !config.same_colors,
-        ENABLED..DETECT if current > 0 => {
-            let lock = &mut config.locks[current - 1];
+        ENABLED if current == BRIGHTNESS_TAB => config.brightness.enabled = !config.brightness.enabled,
+        LAYOUT..ACCENT if current == BRIGHTNESS_TAB => config.brightness.layout = id - LAYOUT,
+        COLOR..FONT if current == BRIGHTNESS_TAB => {
+            open_own_color(hwnd, config, COLOR_NAMES.len() + id - COLOR);
+            return Ok(());
+        }
+        ENABLED..DETECT if (FIRST_LOCK_TAB..TIME_TAB).contains(&current) => {
+            let lock = &mut config.locks[current - FIRST_LOCK_TAB];
             match id {
                 ENABLED => lock.enabled = !lock.enabled,
                 LOCK_STYLE..LOCK_COLOR => lock.style = id - LOCK_STYLE,
                 _ => {
-                    let index = COLOR_NAMES.len() + (current - 1) * 3 + id - LOCK_COLOR;
-                    if config.same_colors {
-                        // Choosing the color of one key separates them all, starting from what was on screen.
-                        config.locks = std::array::from_fn(|i| config.shown_lock(i));
-                        config.same_colors = false;
-                    }
-                    open_view(hwnd, View::Color(index, Hsv::from_rgb(rgb(*config.color(index)))), PAD);
-                    UI.with_borrow_mut(|ui| ui.config = config);
-                    refresh(hwnd);
+                    let index = FIRST_LOCK_COLOR + (current - FIRST_LOCK_TAB) * 3 + id - LOCK_COLOR;
+                    open_own_color(hwnd, config, index);
                     return Ok(());
                 }
             }
@@ -615,6 +724,19 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         ACCENT => config.accent = !config.accent,
+        INSTALL => {
+            if let Some(version) = UI.with_borrow(Ui::latest) {
+                set_update(hwnd, Update::Installing(version));
+                update::install(hwnd, version);
+            }
+            return Ok(());
+        }
+        LINK => {
+            let address = HSTRING::from(format!("https://github.com/{}", update::REPOSITORY));
+            let result = unsafe { ShellExecuteW(Some(hwnd), w!("open"), &address, None, None, SW_SHOWNORMAL) };
+            // Up to 32, it is an error code.
+            return if result.0 as usize > 32 { Ok(()) } else { Err(E_FAIL.into()) };
+        }
         FONT => {
             open_view(hwnd, View::Font(FontPicker::new(&config.font)?), SEARCH);
             return Ok(());
@@ -645,12 +767,14 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Main | View::Lock(_) | View::Time => id,
-        View::Color(index, _) if current > 0 => LOCK_COLOR + (index - COLOR_NAMES.len()) % 3,
-        View::Color(index, _) => COLOR + index,
+        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About => id,
+        View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
+            None => COLOR + index % COLOR_NAMES.len(),
+            Some(index) => LOCK_COLOR + index % 3,
+        },
         View::Font(_) => FONT,
     });
-    open_view(hwnd, if current > 0 { View::Lock(current - 1) } else { View::Main }, focus);
+    open_view(hwnd, tab_view(current), focus);
     Ok(())
 }
 
@@ -664,7 +788,7 @@ fn detect(hwnd: HWND, input: LPARAM) -> Result<()> {
     config.locks[locks::FN].enabled = true;
     config.save()?;
     config::set_fn_lock(true)?;
-    unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(locks::FN + 1), LPARAM(0))? };
+    unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(FIRST_LOCK_TAB + locks::FN), LPARAM(0))? };
     open_view(hwnd, View::Lock(locks::FN), DETECT);
     Ok(())
 }
@@ -763,11 +887,10 @@ fn outline(canvas: &Canvas, r: D2D_RECT_F, radius: f32, color: Rgb) {
     canvas.stroke(r.left, r.top, r.right - r.left, r.bottom - r.top, radius, 2.0);
 }
 
-/// A layout with the current colors and font, centered in `r`.
-fn sample(canvas: &Canvas, config: &Config, r: D2D_RECT_F) {
-    let layout = &LAYOUTS[config.layout];
+/// A layout with the current font, centered in `r`.
+fn sample(canvas: &Canvas, layout: &Layout, colors: [COLORREF; 4], r: D2D_RECT_F) {
     fit(canvas, layout.width, layout.height, r, || {
-        layout::paint(canvas, config, State { level: 0.65, mute: 0.0, muted: false }, false)
+        layout::paint(canvas, layout, colors, State { level: 0.65, mute: 0.0, muted: false }, false)
     });
 }
 
@@ -807,10 +930,28 @@ fn fade(canvas: &Canvas, r: D2D_RECT_F) {
 fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
     fill(canvas, area(0.0, 0.0, WIDTH, HEIGHT), 0.0, rgb(BACKGROUND));
     let heading = |title, left, top| text(canvas, title, 13.0, GRAY, LEADING, area(left, top, 300.0, 24.0));
+    if ui.view.has(TAB) {
+        let (status, color) = match ui.update {
+            Update::None => (format!("Glint {}", update::name(update::current())), GRAY),
+            Update::Available(new) => (format!("Nova versão disponível: {}", update::name(new)), WHITE),
+            Update::Installing(new) => (format!("Baixando e instalando a versão {}…", update::name(new)), WHITE),
+            Update::Failed(new) => {
+                (format!("Não foi possível baixar a versão {}. Tente de novo.", update::name(new)), WHITE)
+            }
+        };
+        text(canvas, &status, 12.0, color, LEADING, area(LEFT, 643.0, 440.0, 26.0));
+    }
     let title = match &ui.view {
         View::Main => {
-            heading("Cores", LEFT, 396.0);
-            heading("Fonte", LEFT, 504.0);
+            heading("Cores", LEFT, 380.0);
+            heading("Fonte", LEFT, 488.0);
+            return;
+        }
+        View::Brightness => {
+            heading("Cores", LEFT, 380.0);
+            let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
+            note("Aparece quando o brilho da tela de um notebook muda. Monitores externos não avisam o Windows.", 488.0);
+            note("O indicador do próprio Windows também aparece, logo abaixo: não há como desligá-lo.", 506.0);
             return;
         }
         View::Lock(index) => {
@@ -820,11 +961,11 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
             if !ui.config.locks[*index].enabled {
                 fade(canvas, preview);
             }
-            heading("Cores", LEFT, 396.0);
+            heading("Cores", LEFT, 380.0);
             if *index == locks::FN {
                 let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
-                note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 572.0);
-                note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 590.0);
+                note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 556.0);
+                note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 574.0);
             }
             return;
         }
@@ -848,6 +989,24 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
             text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 240.0, CONTENT, 18.0));
             return;
         }
+        View::About => {
+            fill(canvas, area(LEFT, 64.0, CONTENT, 100.0), 12.0, rgb(CARD));
+            // The same marks as in the icon.
+            for (i, half) in [6.0, 10.5, 15.0, 21.0].into_iter().enumerate() {
+                canvas.color(mix_rgb([1.0, 0.91, 0.78], SELECTED, 0.4 + i as f32 * 0.2), 1.0);
+                canvas.fill(LEFT + 24.0 + i as f32 * 12.0, 114.0 - half, 6.0, 2.0 * half, 3.0);
+            }
+            text(canvas, "Glint", 24.0, WHITE, LEADING, area(LEFT + 92.0, 82.0, 400.0, 34.0));
+            let about = "Indicador de volume, brilho e teclas para Windows";
+            text(canvas, about, 13.0, GRAY, LEADING, area(LEFT + 92.0, 118.0, 440.0, 22.0));
+            let version = update::name(update::current());
+            for (name, value, top) in [("Versão instalada", &*version, 176.0), ("Autor", AUTHOR, 240.0)] {
+                fill(canvas, area(LEFT, top, CONTENT, 52.0), 12.0, rgb(CARD));
+                text(canvas, name, 14.0, WHITE, LEADING, area(LEFT + 16.0, top, 200.0, 52.0));
+                text(canvas, value, 13.0, GRAY, TRAILING, area(LEFT, top, CONTENT - 16.0, 52.0));
+            }
+            return;
+        }
         View::Color(index, _) if tab(&ui.view) > 0 => {
             &format!("{}: {}", tab_name(tab(&ui.view)), color_name(*index))
         }
@@ -858,8 +1017,11 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
     fill(canvas, area(LEFT, 56.0, CONTENT, 156.0), 12.0, rgb(CARD));
     let preview = area(LEFT + 16.0, 66.0, CONTENT - 32.0, 136.0);
     match tab(&ui.view) {
-        0 => sample(canvas, &ui.config, preview),
-        tab => lock_samples(canvas, &ui.config, tab - 1, preview),
+        tab @ (VOLUME_TAB | BRIGHTNESS_TAB) => {
+            let (layouts, chosen, colors) = design(&ui.config, tab);
+            sample(canvas, &layouts[chosen], colors, preview);
+        }
+        tab => lock_samples(canvas, &ui.config, tab - FIRST_LOCK_TAB, preview),
     }
 
     let input = if let View::Font(_) = ui.view { SEARCH } else { HEX };
@@ -886,14 +1048,14 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
     let on_card = matches!(id, PREVIOUS_FACE | NEXT_FACE);
     fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
-    if ![ACCENT, SAME].contains(&id) && (id >= NATIVE || id - TAB == tab(&ui.view)) {
+    if ![ACCENT, SAME, INSTALL].contains(&id) && (id >= NATIVE || id - TAB == tab(&ui.view)) {
         fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
     }
 
     // An option with a preview above its name.
     let option = |name, selected| {
         let color = if selected { WHITE } else { GRAY };
-        text(canvas, name, 13.0, color, CENTER, area(x, y + 88.0, width, 24.0));
+        text(canvas, name, 13.0, color, CENTER, area(x, y + 84.0, width, 24.0));
         if selected {
             outline(canvas, r, 12.0, SELECTED);
         }
@@ -908,11 +1070,15 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         toggle(canvas, x + width - 56.0, y + 15.0, on);
     };
     // Only the views of the lock keys have the controls that use this.
-    let lock_index = tab(&ui.view).saturating_sub(1).min(locks::FN);
+    let lock_index = tab(&ui.view).saturating_sub(FIRST_LOCK_TAB).min(locks::FN);
     let lock = &config.shown_lock(lock_index);
-    // The lock keys may still use the colors of the volume.
+    let (layouts, chosen, colors) = design(config, tab(&ui.view));
+    // The others may still use the colors of the volume.
     let unused = if config.same_colors { LAYOUT..ACCENT } else { LAYOUT..FONT };
-    let mut faded = config.native_volume && unused.contains(&id) && id != SAME;
+    let mut faded = match ui.view {
+        View::Brightness => !config.brightness.enabled && (LAYOUT..FONT).contains(&id) && id != SAME,
+        _ => config.native_volume && unused.contains(&id) && id != SAME,
+    };
     let small_switch = |name, on| {
         text(canvas, name, 13.0, GRAY, TRAILING, area(x, y, width - 56.0, height));
         toggle(canvas, x + width - 46.0, y + 5.0, on);
@@ -922,6 +1088,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             let color = if id - TAB == tab(&ui.view) { WHITE } else { GRAY };
             text(canvas, tab_name(id - TAB), 13.0, color, CENTER, r);
         }
+        ENABLED if tab(&ui.view) == BRIGHTNESS_TAB => switch("Mostrar o brilho", config.brightness.enabled),
         ENABLED => switch(&*format!("Mostrar o {}", locks::NAMES[lock_index]), lock.enabled),
         LOCK_STYLE..LOCK_COLOR => {
             let style = id - LOCK_STYLE;
@@ -941,11 +1108,11 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         }
         LAYOUT..ACCENT => {
             let index = id - LAYOUT;
-            sample(canvas, &Config { layout: index, ..*config }, area(x + 12.0, y + 10.0, width - 24.0, 72.0));
-            option(LAYOUTS[index].name, index == config.layout);
+            sample(canvas, &layouts[index], colors, area(x + 12.0, y + 10.0, width - 24.0, 72.0));
+            option(layouts[index].name, index == chosen);
         }
         COLOR..FONT => {
-            color_card(COLOR_NAMES[id - COLOR], config.shown_colors()[id - COLOR]);
+            color_card(COLOR_NAMES[id - COLOR], colors[id - COLOR]);
         }
         FONT => {
             canvas.color(WHITE, 1.0);
@@ -965,6 +1132,15 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         APPLY => {
             fill(canvas, r, 12.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
             text(canvas, "Aplicar", 13.0, rgb(BACKGROUND), CENTER, r);
+        }
+        LINK => {
+            text(canvas, "Repositório", 14.0, WHITE, LEADING, area(x + 16.0, y, 200.0, height));
+            let address = format!("github.com/{}", update::REPOSITORY);
+            text(canvas, &address, 13.0, SELECTED, TRAILING, area(x, y, width - 16.0, height));
+        }
+        INSTALL => {
+            fill(canvas, r, 8.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
+            text(canvas, "Instalar", 12.0, rgb(BACKGROUND), CENTER, r);
         }
         CANCEL => text(canvas, "Cancelar", 13.0, GRAY, CENTER, r),
         _ => text(canvas, "Restaurar padrão", 13.0, GRAY, CENTER, r),
@@ -1175,6 +1351,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             // Windows frees the input there.
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
+        WM_UPDATE => {
+            let update = match (update::unpack(lparam), UI.with_borrow(|ui| ui.latest())) {
+                (Some(new), _) => Update::Available(new),
+                (None, Some(new)) => Update::Failed(new),
+                (None, None) => Update::None,
+            };
+            set_update(hwnd, update);
+        }
         // The accent color of Windows changed.
         WM_DWMCOLORIZATIONCOLORCHANGED => refresh(hwnd),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
@@ -1233,15 +1417,15 @@ mod tests {
     #[test]
     fn colors_belong_to_their_tab() {
         let tab_of = |index| tab(&View::Color(index, Hsv::from_rgb(WHITE)));
-        assert_eq!([0, 3, 4, 6, 7, 15].map(tab_of), [0, 0, 1, 1, 2, 4]);
-        assert_eq!((color_name(3), color_name(7), color_name(15)), ("Texto", "Ativo", "Texto"));
+        assert_eq!([0, 3, 4, 7, 8, 10, 11, 19].map(tab_of), [0, 0, 1, 1, 2, 2, 3, 5]);
+        assert_eq!((color_name(3), color_name(4), color_name(11), color_name(19)), ("Texto", "Início do nível", "Ativo", "Texto"));
     }
 
     #[test]
     fn controls_fit_and_do_not_overlap() {
         let color = View::Color(0, Hsv::from_rgb(WHITE));
         let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
-        for view in [View::Main, View::Lock(0), View::Lock(locks::FN), View::Time, color, font] {
+        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, View::About, color, font] {
             let all: Vec<_> = (TAB..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
             for (i, a) in all.iter().enumerate() {
                 assert!(a.left >= LEFT && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);

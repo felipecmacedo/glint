@@ -191,6 +191,10 @@ impl Canvas {
         Ok(())
     }
 
+    pub fn line(&self, from: Vector2, to: Vector2, width: f32) {
+        unsafe { self.target.DrawLine(from, to, &self.brush, width, None) };
+    }
+
     pub fn stroke(&self, left: f32, top: f32, width: f32, height: f32, radius: f32, line: f32) {
         let half = line / 2.0;
         let shape = rounded(left + half, top + half, width - line, height - line, radius - half);

@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod brightness;
 mod canvas;
 mod config;
 mod layout;
@@ -7,6 +8,7 @@ mod locks;
 mod osd;
 mod panel;
 mod picker;
+mod update;
 
 use osd::Osd;
 use std::{
@@ -26,9 +28,12 @@ use windows::{
 const WM_VOLUME: u32 = WM_APP;
 const WM_DEVICE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
-/// The settings changed. WPARAM: what to show, 0 for the volume, 1 + the index of a lock key,
-/// or anything else for the first lock key in use.
+/// The settings changed. WPARAM: the tab of the panel, which tells what to show.
 const WM_CONFIG: u32 = WM_APP + 3;
+/// WPARAM: the new brightness of the screen, in percent.
+const WM_BRIGHTNESS: u32 = WM_APP + 4;
+/// LPARAM: a newer version, as in `update::unpack`.
+const WM_UPDATE: u32 = WM_APP + 5;
 const HIDE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
 const FRAME_MS: u32 = 10;
@@ -52,6 +57,7 @@ thread_local! {
     static ICON: Cell<HICON> = Cell::new(osd::icon().unwrap_or_default());
     /// The last known states of the four lock keys.
     static LOCKS: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
+    static LISTENS_TO_BRIGHTNESS: Cell<bool> = const { Cell::new(false) };
     static LAST_FN: Cell<Option<Instant>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
@@ -136,6 +142,15 @@ fn show_volume(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
+/// Without `percent`, shows the last one.
+fn show_brightness(hwnd: HWND, percent: Option<u32>) -> Result<()> {
+    if OSD.with_borrow(|osd| osd.config.brightness.enabled) {
+        OSD.with_borrow_mut(|osd| osd.show_brightness(percent))?;
+        start(hwnd);
+    }
+    Ok(())
+}
+
 fn show_lock(hwnd: HWND, index: usize, replay: bool) -> Result<()> {
     if OSD.with_borrow(|osd| osd.config.locks[index].enabled) {
         OSD.with_borrow_mut(|osd| osd.show_lock(index, LOCKS.get()[index], replay))?;
@@ -187,6 +202,9 @@ fn listen(hwnd: HWND) {
     let [caps, num, scroll] = locks::states();
     LOCKS.set([caps, num, scroll, config::fn_lock()]);
     _ = locks::listen(hwnd, config.locks.iter().any(|lock| lock.enabled));
+    if config.brightness.enabled && !LISTENS_TO_BRIGHTNESS.replace(true) {
+        brightness::listen(hwnd);
+    }
 }
 
 /// Draws one frame and keeps the frame timer only while something moves.
@@ -216,6 +234,24 @@ fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) {
         }
         _ = Shell_NotifyIconW(action, &data);
     }
+}
+
+fn notify_update(hwnd: HWND, version: update::Version) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let title = format!("Glint {} disponível", update::name(version));
+    for (to, from) in data.szInfoTitle.iter_mut().zip(title.encode_utf16()) {
+        *to = from;
+    }
+    for (to, from) in data.szInfo.iter_mut().zip("Clique para abrir o painel e instalar.".encode_utf16()) {
+        *to = from;
+    }
+    unsafe { _ = Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 fn tray_menu(hwnd: HWND) -> Result<()> {
@@ -248,6 +284,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             _ = show_volume(hwnd);
         }
         WM_VOLUME => _ = show_volume(hwnd),
+        WM_BRIGHTNESS => _ = show_brightness(hwnd, Some(wparam.0 as u32)),
         WM_INPUT => {
             _ = key_input(hwnd, lparam);
             // Windows frees the input there.
@@ -264,13 +301,23 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             OSD.with_borrow_mut(Osd::reload_config);
             listen(hwnd);
             let in_use = || OSD.with_borrow(|osd| osd.config.locks.iter().position(|lock| lock.enabled));
-            let lock = if wparam.0 > LOCKS.get().len() { in_use() } else { wparam.0.checked_sub(1) };
-            _ = match lock {
-                Some(lock) => show_lock(hwnd, lock, true),
-                None => show_volume(hwnd),
+            _ = match wparam.0 {
+                panel::VOLUME_TAB => show_volume(hwnd),
+                panel::BRIGHTNESS_TAB => show_brightness(hwnd, None),
+                tab @ panel::FIRST_LOCK_TAB..panel::TIME_TAB => show_lock(hwnd, tab - panel::FIRST_LOCK_TAB, true),
+                // The times: a lock key in use shows both of them.
+                _ => match in_use() {
+                    Some(lock) => show_lock(hwnd, lock, true),
+                    None => show_volume(hwnd),
+                },
             };
         }
-        WM_TRAY if lparam.0 as u32 == WM_LBUTTONUP => open_panel(),
+        WM_TRAY if [WM_LBUTTONUP, NIN_BALLOONUSERCLICK].contains(&(lparam.0 as u32)) => open_panel(),
+        WM_UPDATE => {
+            if let Some(version) = update::unpack(lparam) {
+                notify_update(hwnd, version);
+            }
+        }
         WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP => _ = tray_menu(hwnd),
         WM_COMMAND if wparam.0 & 0xFFFF == MENU_PANEL => open_panel(),
         WM_COMMAND if wparam.0 & 0xFFFF == MENU_EXIT => unsafe { _ = DestroyWindow(hwnd) },
@@ -315,6 +362,7 @@ fn main() -> Result<()> {
 
         listen(hwnd);
         tray(hwnd, NIM_ADD);
+        update::look(hwnd, true);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {

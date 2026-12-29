@@ -3,7 +3,7 @@
 use crate::{
     canvas::*,
     config::{Config, DISPLAY_MS},
-    layout::{self, LAYOUTS, LOCK_STYLES, LockStyle, State},
+    layout::{self, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, LockStyle, State},
 };
 use std::time::Instant;
 use windows::{
@@ -19,16 +19,29 @@ use windows::{
 const PAD: f32 = 28.0;
 const MARGIN: f32 = 36.0;
 const SLIDE: f32 = 10.0;
+/// Windows shows its own brightness display at the bottom, and there is no way to turn that off.
+const ABOVE_WINDOWS: f32 = 90.0;
+
+/// What is on screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Volume,
+    Brightness,
+    /// The index of a lock key, and whether it is on.
+    Lock(usize, bool),
+}
 
 pub struct Osd {
     pub config: Config,
-    /// The lock key to show instead of the volume, and whether it is on.
-    lock: Option<(usize, bool)>,
+    shown: Shown,
     percent: u32,
+    /// Windows only tells it when it changes, so until then this is just an example.
+    brightness: u32,
     muted: bool,
     visible: bool,
     // Animated values, each from 0 to 1.
     level: f32,
+    brightness_level: f32,
     mute: f32,
     light: f32,
     alpha: f32,
@@ -44,11 +57,13 @@ impl Osd {
     pub fn new() -> Self {
         Osd {
             config: Config::load(),
-            lock: None,
+            shown: Shown::Volume,
             percent: 0,
+            brightness: 65,
             muted: false,
             visible: false,
             level: 0.0,
+            brightness_level: 0.0,
             mute: 0.0,
             light: 0.0,
             alpha: 0.0,
@@ -71,21 +86,27 @@ impl Osd {
 
     pub fn show_volume(&mut self, percent: u32, muted: bool) -> Result<()> {
         (self.percent, self.muted) = (percent, muted);
-        self.show(None)
+        self.show(Shown::Volume)
+    }
+
+    /// Without `percent`, shows the last one.
+    pub fn show_brightness(&mut self, percent: Option<u32>) -> Result<()> {
+        self.brightness = percent.unwrap_or(self.brightness);
+        self.show(Shown::Brightness)
     }
 
     /// `replay` runs the whole animation even if the key is already on screen.
     pub fn show_lock(&mut self, index: usize, on: bool, replay: bool) -> Result<()> {
-        if replay || self.alpha == 0.0 || self.lock.is_none_or(|(shown, _)| shown != index) {
+        if replay || self.alpha == 0.0 || !matches!(self.shown, Shown::Lock(shown, _) if shown == index) {
             self.light = !on as u8 as f32;
         }
-        self.show(Some((index, on)))
+        self.show(Shown::Lock(index, on))
     }
 
     /// How long a lock key takes to go from off to on. Without an icon, only the text changes color.
     fn light_ms(&self) -> u32 {
-        match self.lock {
-            Some((index, _)) if self.config.locks[index].style != 0 => self.config.liquid_ms,
+        match self.shown {
+            Shown::Lock(index, _) if self.config.locks[index].style != 0 => self.config.liquid_ms,
             _ => *DISPLAY_MS.start(),
         }
     }
@@ -97,22 +118,25 @@ impl Osd {
 
     /// Width, height, and whether it goes to the side of the screen.
     fn shape(&self) -> (f32, f32, bool) {
-        if let Some((index, _)) = self.lock {
-            let LockStyle { width, height, .. } = LOCK_STYLES[self.config.locks[index].style];
-            (width, height, false)
-        } else {
-            let layout = &LAYOUTS[self.config.layout];
-            (layout.width, layout.height, layout.at_side)
-        }
+        let layout: &Layout = match self.shown {
+            Shown::Lock(index, _) => {
+                let LockStyle { width, height, .. } = LOCK_STYLES[self.config.locks[index].style];
+                return (width, height, false);
+            }
+            Shown::Volume => &LAYOUTS[self.config.layout],
+            Shown::Brightness => &BRIGHTNESS_LAYOUTS[self.config.brightness.layout],
+        };
+        (layout.width, layout.height, layout.at_side)
     }
 
     /// Sets what to show and where: the monitor that has the cursor.
-    fn show(&mut self, lock: Option<(usize, bool)>) -> Result<()> {
-        if self.lock.map(|(index, _)| index) != lock.map(|(index, _)| index) {
+    fn show(&mut self, shown: Shown) -> Result<()> {
+        if self.shown != shown {
             // The size may be another one.
             self.canvas = None;
         }
-        self.lock = lock;
+        self.shown = shown;
+        let lift = if shown == Shown::Brightness { ABOVE_WINDOWS } else { 0.0 };
         unsafe {
             let mut cursor = POINT::default();
             _ = GetCursorPos(&mut cursor);
@@ -131,7 +155,7 @@ impl Osd {
             self.position = if at_side {
                 POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
             } else {
-                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
+                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD + lift) }
             };
         }
         if !self.moving {
@@ -155,10 +179,12 @@ impl Osd {
         } else {
             f32::INFINITY
         };
+        let on = matches!(self.shown, Shown::Lock(_, true));
         let light_time = self.light_ms().max(1) as f32 / 1000.0;
         let moving = [
             ease(&mut self.level, self.percent as f32 / 100.0, elapsed),
-            approach(&mut self.light, self.lock.is_some_and(|(_, on)| on) as u8 as f32, elapsed / light_time),
+            ease(&mut self.brightness_level, self.brightness as f32 / 100.0, elapsed),
+            approach(&mut self.light, on as u8 as f32, elapsed / light_time),
             ease(&mut self.mute, self.muted as u8 as f32, elapsed),
             ease(&mut self.alpha, self.visible as u8 as f32, elapsed),
         ];
@@ -181,11 +207,20 @@ impl Osd {
         canvas.draw(|canvas| {
             canvas.clear();
             canvas.place(1.0, PAD, PAD);
-            if let Some((index, on)) = self.lock {
-                layout::paint_lock(canvas, index, &self.config.shown_lock(index), on, self.light, true);
-            } else {
-                let state = State { level: self.level, mute: self.mute, muted: self.muted };
-                layout::paint(canvas, &self.config, state, true);
+            let config = &self.config;
+            match self.shown {
+                Shown::Lock(index, on) => {
+                    layout::paint_lock(canvas, index, &config.shown_lock(index), on, self.light, true);
+                }
+                Shown::Volume => {
+                    let state = State { level: self.level, mute: self.mute, muted: self.muted };
+                    layout::paint(canvas, &LAYOUTS[config.layout], config.shown_colors(), state, true);
+                }
+                Shown::Brightness => {
+                    let state = State { level: self.brightness_level, mute: 0.0, muted: false };
+                    let layout = &BRIGHTNESS_LAYOUTS[config.brightness.layout];
+                    layout::paint(canvas, layout, config.shown_brightness(), state, true);
+                }
             }
         })?;
         // It comes in from the edge that it sits on.

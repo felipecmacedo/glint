@@ -44,8 +44,15 @@ Root: HKCU; Subkey: "Software\Glint"; ValueType: none; Flags: dontcreatekey unin
 
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,Glint}"; Flags: nowait postinstall skipifsilent
+; An update from the panel is silent, and opens the program again.
+Filename: "{app}\{#Exe}"; Flags: nowait; Check: IsUpdate
 
 [Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
 function StartsWithWindows: Boolean;
 begin
   Result := RegValueExists(HKCU, '{#RunKey}', 'Glint');

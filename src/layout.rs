@@ -1,6 +1,6 @@
 //! The designs that the user can choose from.
 
-use crate::{canvas::*, config::{Config, Lock}, locks};
+use crate::{canvas::*, config::Lock, locks};
 use std::f32::consts::{PI, TAU};
 use windows::Win32::{Foundation::COLORREF, Graphics::{Direct2D::Common::D2D_RECT_F, DirectWrite::*}};
 use windows_numerics::Vector2;
@@ -26,6 +26,15 @@ pub const LAYOUTS: [Layout; 6] = [
     Layout { name: "Vertical", width: 56.0, height: 224.0, radius: ROUND, at_side: true, paint: vertical },
 ];
 
+pub const BRIGHTNESS_LAYOUTS: [Layout; 6] = [
+    Layout { name: "Raios", width: 124.0, height: 124.0, radius: ROUND, at_side: false, paint: rays },
+    Layout { name: "Linha", width: 288.0, height: 48.0, radius: ROUND, at_side: false, paint: sun_line },
+    Layout { name: "Blocos", width: 296.0, height: 56.0, radius: 16.0, at_side: false, paint: sun_blocks },
+    Layout { name: "Cápsula", width: 248.0, height: 56.0, radius: ROUND, at_side: false, paint: capsule },
+    Layout { name: "Sol", width: 132.0, height: 140.0, radius: 26.0, at_side: false, paint: big_sun },
+    Layout { name: "Vertical", width: 60.0, height: 212.0, radius: 22.0, at_side: true, paint: column },
+];
+
 /// What to show. `level` and `mute` go from 0 to 1 and may be halfway through an animation.
 #[derive(Clone, Copy)]
 pub struct State {
@@ -44,10 +53,10 @@ struct Scene<'a> {
     gray: Rgb,
 }
 
-/// Draws the chosen layout with its top left corner at the origin.
-pub fn paint(canvas: &Canvas, config: &Config, state: State, shadow: bool) {
-    let layout = &LAYOUTS[config.layout];
-    let [start, end, background, text] = config.shown_colors().map(rgb);
+/// Draws a layout with its top left corner at the origin.
+/// The colors are those of the level start, the level end, the background and the text.
+pub fn paint(canvas: &Canvas, layout: &Layout, colors: [COLORREF; 4], state: State, shadow: bool) {
+    let [start, end, background, text] = colors.map(|c: COLORREF| rgb(c));
     card(canvas, layout.width, layout.height, layout.radius, background, text, shadow);
     (layout.paint)(&Scene { canvas, state, start, end, background, text, gray: mix_rgb(background, text, 0.55) });
 }
@@ -148,11 +157,47 @@ impl Scene<'_> {
 
     /// Percentage, or "mudo" in a smaller size.
     fn label(&self, size: f32, muted_size: f32, align: DWRITE_TEXT_ALIGNMENT, rect: D2D_RECT_F) {
-        let percent = ((self.state.level * 100.0).round() as u32).to_string();
+        let percent = self.percent();
         let (text, size, color) =
             if self.state.muted { ("mudo", muted_size, self.gray) } else { (&*percent, size, self.text) };
         self.canvas.color(color, 1.0);
         _ = self.canvas.text(text, &self.canvas.font, size, align, rect);
+    }
+
+    /// A sun whose rays grow from nothing as `rays` goes from 0 to 1.
+    fn sun(&self, x: f32, y: f32, radius: f32, rays: f32, color: Rgb) {
+        let disc = radius * 0.48;
+        self.canvas.color(color, 1.0);
+        self.canvas.fill(x - disc, y - disc, 2.0 * disc, 2.0 * disc, ROUND);
+        if rays > 0.0 {
+            for i in 0..8 {
+                self.ray(x, y, i as f32 / 8.0, radius * 0.68, radius * mix(0.68, 1.0, rays), radius * 0.15);
+            }
+        }
+    }
+
+    /// A line away from a center. `turn` goes clockwise from the top, from 0 to 1.
+    fn ray(&self, x: f32, y: f32, turn: f32, from: f32, to: f32, width: f32) {
+        let (sin, cos) = (TAU * turn).sin_cos();
+        let at = |distance: f32| Vector2 { x: x + sin * distance, y: y - cos * distance };
+        self.canvas.line(at(from), at(to), width);
+    }
+
+    /// Fills the whole card up to the level. What `paint` draws takes a color that stands out on each part.
+    fn flood(&self, layout: &Layout, vertical: bool, paint: impl Fn(Rgb)) {
+        let (width, height, level) = (layout.width, layout.height, self.state.level);
+        let (right, top) = if vertical { (width, height * (1.0 - level)) } else { (width * level, 0.0) };
+        let part = [(0.0, top), (right, top), (right, height), (0.0, height)].map(|(x, y)| Vector2 { x, y });
+        paint(self.text);
+        _ = self.canvas.within(&part, || {
+            self.canvas.color(self.accent(level), 1.0);
+            self.canvas.fill(0.0, 0.0, width, height, layout.radius);
+            paint(self.background);
+        });
+    }
+
+    fn percent(&self) -> String {
+        ((self.state.level * 100.0).round() as u32).to_string()
     }
 
     /// A continuous horizontal bar.
@@ -222,6 +267,57 @@ fn vertical(scene: &Scene) {
     scene.canvas.color(color, 1.0);
     scene.canvas.fill(28.0 - width / 2.0, 52.0 + height - filled, width, filled, ROUND);
     scene.label(18.0, 14.0, DWRITE_TEXT_ALIGNMENT_CENTER, area(0.0, 16.0, 56.0, 28.0));
+}
+
+fn rays(scene: &Scene) {
+    const COUNT: usize = 28;
+    for i in 0..COUNT {
+        let position = i as f32 / (COUNT - 1) as f32;
+        let strength = lit(i, COUNT, scene.state.level);
+        scene.canvas.color(scene.accent(position), mix(0.16, 1.0, strength));
+        scene.ray(62.0, 62.0, i as f32 / COUNT as f32, 38.0, mix(44.0, 51.0, strength), 3.0);
+    }
+    scene.label(30.0, 19.0, DWRITE_TEXT_ALIGNMENT_CENTER, area(12.0, 12.0, 100.0, 100.0));
+}
+
+fn sun_line(scene: &Scene) {
+    scene.sun(32.0, 24.0, 10.0, scene.state.level, scene.accent(scene.state.level));
+    scene.bar(54.0, 24.0, 166.0, 6.0);
+    scene.label(18.0, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING, area(220.0, 0.0, 46.0, 48.0));
+}
+
+fn sun_blocks(scene: &Scene) {
+    const COUNT: usize = 10;
+    scene.sun(31.0, 28.0, 11.0, scene.state.level, scene.accent(scene.state.level));
+    for i in 0..COUNT {
+        // Each block is taller than the one before.
+        let (height, strength) = (8.0 + 2.0 * i as f32, lit(i, COUNT, scene.state.level));
+        scene.canvas.color(scene.accent(i as f32 / (COUNT - 1) as f32), mix(0.16, 1.0, strength));
+        scene.canvas.fill(56.0 + i as f32 * 17.0, 28.0 - height / 2.0, 12.0, height, 4.0);
+    }
+    scene.label(24.0, 16.0, DWRITE_TEXT_ALIGNMENT_TRAILING, area(222.0, 0.0, 54.0, 56.0));
+}
+
+fn capsule(scene: &Scene) {
+    scene.flood(&BRIGHTNESS_LAYOUTS[3], false, |color| {
+        scene.sun(32.0, 28.0, 11.0, 1.0, color);
+        let line = area(150.0, 0.0, 74.0, 56.0);
+        _ = scene.canvas.text(&scene.percent(), &scene.canvas.font, 22.0, DWRITE_TEXT_ALIGNMENT_TRAILING, line);
+    });
+}
+
+fn big_sun(scene: &Scene) {
+    let level = scene.state.level;
+    scene.sun(66.0, 56.0, mix(26.0, 36.0, level), level, scene.accent(level));
+    scene.label(24.0, 17.0, DWRITE_TEXT_ALIGNMENT_CENTER, area(0.0, 98.0, 132.0, 32.0));
+}
+
+fn column(scene: &Scene) {
+    scene.flood(&BRIGHTNESS_LAYOUTS[5], true, |color| {
+        scene.sun(30.0, 182.0, 11.0, 1.0, color);
+        let line = area(0.0, 14.0, 60.0, 28.0);
+        _ = scene.canvas.text(&scene.percent(), &scene.canvas.font, 19.0, DWRITE_TEXT_ALIGNMENT_CENTER, line);
+    });
 }
 
 #[cfg(test)]

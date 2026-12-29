@@ -1,17 +1,19 @@
 # Glint
 
-Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
+Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema, mostra o brilho da tela em notebooks e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
 
 ![Painel de configurações do Glint](docs/painel.png)
 
 ## Recursos
 
 - **Seis layouts de volume:** Traços, Linha, Blocos, Anel, Número e Vertical.
+- **Seis layouts de brilho para notebooks:** Raios, Linha, Blocos, Cápsula, Sol e Vertical.
 - **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
 - **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
 - **Efeito de líquido:** o ícone da tecla enche ao ativar e esvazia ao desativar.
 - **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela e quanto o líquido leva para encher ou esvaziar.
 - **Volume do Windows, se preferir:** você pode manter o indicador original e usar só os das teclas.
+- **Atualizações pelo próprio painel:** o Glint avisa quando há uma versão nova.
 - **Início automático com o Windows.**
 
 ![Caps Lock sendo desativado, com o líquido descendo](docs/liquido.png)
@@ -22,6 +24,10 @@ Requer Windows 10 ou 11 de 64 bits.
 
 Execute o instalador `Glint-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
 
+**Para atualizar**, clique em **Instalar** no rodapé do painel quando houver uma versão nova. O Glint baixa o instalador daqui do GitHub, atualiza e abre de novo, mantendo suas configurações. Na versão 0.5.0, que ainda não tem esse botão, baixe o instalador novo e execute por cima, sem desinstalar.
+
+Para saber se há uma versão nova, o Glint consulta a página de releases no GitHub uma vez por dia e ao abrir o painel. Nenhum dado seu é enviado.
+
 ## Como usar
 
 O programa fica na bandeja do sistema, perto do relógio:
@@ -30,6 +36,10 @@ O programa fica na bandeja do sistema, perto do relógio:
 - **Clique direito:** mostra o menu com **Configurações** e **Sair**.
 
 As mudanças são salvas na hora, e o indicador aparece na tela para você ver o resultado. Nos seletores de cor e de fonte, confirme em **Aplicar**.
+
+### Sobre o brilho
+
+O indicador aparece quando o brilho da tela de um notebook muda. Monitores externos não avisam o Windows quando isso acontece, então o Glint não mostra o brilho deles. O indicador do próprio Windows continua aparecendo, porque não há como desligá-lo; o do Glint fica logo acima.
 
 ### Sobre o Fn Lock
 
