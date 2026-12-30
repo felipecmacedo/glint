@@ -34,6 +34,7 @@ const WM_CONFIG: u32 = WM_APP + 3;
 const WM_BRIGHTNESS: u32 = WM_APP + 4;
 /// WPARAM: 0 or the answer to `update::check`. LPARAM: a newer version, as in `update::unpack`.
 const WM_UPDATE: u32 = WM_APP + 5;
+const WM_BRIGHTNESS_READY: u32 = WM_APP + 6;
 const HIDE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
 const FRAME_MS: u32 = 10;
@@ -58,6 +59,7 @@ thread_local! {
     /// The last known states of the four lock keys.
     static LOCKS: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
     static LISTENS_TO_BRIGHTNESS: Cell<bool> = const { Cell::new(false) };
+    static BRIGHTNESS_READY: Cell<bool> = const { Cell::new(false) };
     static LAST_FN: Cell<Option<Instant>> = const { Cell::new(None) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
@@ -146,6 +148,9 @@ fn show_volume(hwnd: HWND) -> Result<()> {
 fn show_brightness(hwnd: HWND, percent: Option<u32>) -> Result<()> {
     if OSD.with_borrow(|osd| osd.config.brightness.enabled) {
         OSD.with_borrow_mut(|osd| osd.show_brightness(percent))?;
+        if percent.is_some() {
+            brightness::hide_native();
+        }
         start(hwnd);
     }
     Ok(())
@@ -205,6 +210,12 @@ fn listen(hwnd: HWND) {
     if config.brightness.enabled && !LISTENS_TO_BRIGHTNESS.replace(true) {
         brightness::listen(hwnd);
     }
+    watch_flyout();
+}
+
+fn watch_flyout() {
+    let config = OSD.with_borrow(|osd| osd.config);
+    brightness::watch_flyout(BRIGHTNESS_READY.get() && config.brightness.enabled && !config.native_volume);
 }
 
 /// Draws one frame and keeps the frame timer only while something moves.
@@ -285,6 +296,11 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         }
         WM_VOLUME => _ = show_volume(hwnd),
         WM_BRIGHTNESS => _ = show_brightness(hwnd, Some(wparam.0 as u32)),
+        WM_BRIGHTNESS_READY => {
+            BRIGHTNESS_READY.set(wparam.0 != 0);
+            LISTENS_TO_BRIGHTNESS.set(wparam.0 != 0);
+            watch_flyout();
+        }
         WM_INPUT => {
             _ = key_input(hwnd, lparam);
             // Windows frees the input there.
@@ -322,12 +338,16 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_COMMAND if wparam.0 & 0xFFFF == MENU_PANEL => open_panel(),
         WM_COMMAND if wparam.0 & 0xFFFF == MENU_EXIT => unsafe { _ = DestroyWindow(hwnd) },
         WM_DESTROY => {
+            brightness::watch_flyout(false);
             tray(hwnd, NIM_DELETE);
             panel::close();
             unsafe { PostQuitMessage(0) };
         }
         // Explorer restarted and lost the tray icon.
-        _ if message == TASKBAR_CREATED.get() => tray(hwnd, NIM_ADD),
+        _ if message == TASKBAR_CREATED.get() => {
+            tray(hwnd, NIM_ADD);
+            watch_flyout();
+        }
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
     LRESULT(0)

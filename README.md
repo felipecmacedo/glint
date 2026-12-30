@@ -39,7 +39,7 @@ As mudanças são salvas na hora, e o indicador aparece na tela para você ver o
 
 ### Sobre o brilho
 
-O indicador aparece quando o brilho da tela de um notebook muda. Monitores externos não avisam o Windows quando isso acontece, então o Glint não mostra o brilho deles. O indicador do próprio Windows continua aparecendo, porque não há como desligá-lo; o do Glint fica logo acima.
+Quando o brilho da tela do notebook muda, o Glint usa o layout escolhido em **Brilho**. No Windows 11, ele oculta o indicador do sistema quando reconhece a janela de brilho. Para manter apenas o indicador do Windows, desative **Mostrar o brilho** no painel. O Glint não mostra o brilho de monitores externos.
 
 ### Sobre o Fn Lock
 
