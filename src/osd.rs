@@ -19,8 +19,6 @@ use windows::{
 const PAD: f32 = 28.0;
 const MARGIN: f32 = 36.0;
 const SLIDE: f32 = 10.0;
-/// Windows shows its own brightness display at the bottom, and there is no way to turn that off.
-const ABOVE_WINDOWS: f32 = 90.0;
 
 /// What is on screen.
 #[derive(Clone, Copy, PartialEq)]
@@ -136,7 +134,6 @@ impl Osd {
             self.canvas = None;
         }
         self.shown = shown;
-        let lift = if shown == Shown::Brightness { ABOVE_WINDOWS } else { 0.0 };
         unsafe {
             let mut cursor = POINT::default();
             _ = GetCursorPos(&mut cursor);
@@ -155,7 +152,7 @@ impl Osd {
             self.position = if at_side {
                 POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
             } else {
-                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD + lift) }
+                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
             };
         }
         if !self.moving {
@@ -285,7 +282,17 @@ pub fn icon(size: i32) -> Result<HICON> {
 
 #[cfg(test)]
 mod tests {
-    use super::{approach, ease, icon};
+    use super::{BRIGHTNESS_LAYOUTS, Osd, Shown, approach, ease, icon};
+
+    #[test]
+    fn brightness_uses_the_selected_layout() {
+        let mut osd = Osd::new();
+        osd.shown = Shown::Brightness;
+        for (index, layout) in BRIGHTNESS_LAYOUTS.iter().enumerate() {
+            osd.config.brightness.layout = index;
+            assert_eq!(osd.shape(), (layout.width, layout.height, layout.at_side), "{}", layout.name);
+        }
+    }
 
     #[test]
     fn icon_comes_in_every_size() {
