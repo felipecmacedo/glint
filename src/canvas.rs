@@ -36,7 +36,7 @@ pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
 
 pub struct Font {
     family: HSTRING,
-    weight: DWRITE_FONT_WEIGHT,
+    pub weight: DWRITE_FONT_WEIGHT,
     style: DWRITE_FONT_STYLE,
     stretch: DWRITE_FONT_STRETCH,
 }

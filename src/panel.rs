@@ -1077,7 +1077,16 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
     canvas.fill(0.0, 0.0, WIDTH, HEIGHT, 0.0);
     canvas.place(1.0, (slide - 1.0) * MENU_WIDTH, 0.0);
     fill(canvas, area(0.0, 0.0, MENU_WIDTH, HEIGHT), 0.0, rgb(CARD));
-    menu_icon(canvas);
+    menu_icon(canvas, WHITE);
+    let header = |text: &str, weight, size, color, left, top| {
+        canvas.color(color, 1.0);
+        let mut font = Font::regular("Segoe UI");
+        font.weight = weight;
+        _ = canvas.text(text, &font, size, LEADING, area(left, top, MENU_WIDTH - left, 36.0));
+    };
+    header("Glint", DWRITE_FONT_WEIGHT_BOLD, 18.0, WHITE, LEFT + 38.0, 13.0);
+    // Lower, so that both stand on the same line.
+    header(&update::name(update::current()), DWRITE_FONT_WEIGHT_LIGHT, 13.0, GRAY, LEFT + 92.0, 15.0);
     for id in TAB..NATIVE {
         paint_button(canvas, ui, id, ODS_FLAGS(0));
     }
@@ -1097,9 +1106,9 @@ fn paint_controls(canvas: &Canvas, ui: &Ui, view: &View) {
 }
 
 /// Three lines.
-fn menu_icon(canvas: &Canvas) {
+fn menu_icon(canvas: &Canvas, color: Rgb) {
     let r = bounds(MENU);
-    canvas.color(WHITE, 1.0);
+    canvas.color(color, 1.0);
     for i in 0..3 {
         canvas.fill(r.left + 9.0, r.top + 11.0 + i as f32 * 6.0, 18.0, 2.0, 1.0);
     }
@@ -1235,6 +1244,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let r = bounds(id);
     let (x, y, width, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
     let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
+    let focused = has(ODS_FOCUS) && !has(ODS_NOFOCUSRECT);
     let on_card = matches!(
         id, TAB..NATIVE | PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID
     ) || id == MENU && ui.slide >= 1.0;
@@ -1275,12 +1285,9 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         toggle(canvas, x + width - 46.0, y + 5.0, on);
     };
     match id {
-        MENU => {
-            if has(ODS_SELECTED) {
-                fill(canvas, r, 12.0, PRESSED);
-            }
-            menu_icon(canvas);
-        }
+        // Only its color reacts, because a box around it looks out of place.
+        MENU if has(ODS_SELECTED) => menu_icon(canvas, GRAY),
+        MENU => menu_icon(canvas, if focused { SELECTED } else { WHITE }),
         TAB..NATIVE => {
             let selected = id - TAB == tab(&ui.view);
             if selected || has(ODS_SELECTED) {
@@ -1371,7 +1378,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     if faded {
         fade(canvas, r);
     }
-    if has(ODS_FOCUS) && !has(ODS_NOFOCUSRECT) {
+    if focused && id != MENU {
         outline(canvas, r, 12.0, WHITE);
     }
 }
