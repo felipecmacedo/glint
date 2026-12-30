@@ -1226,7 +1226,7 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             heading("Cores", LEFT, 380.0);
             let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
             note("Aparece quando o brilho da tela de um notebook muda. Monitores externos não avisam o Windows.", 488.0);
-            note("O indicador do próprio Windows também aparece, logo abaixo: não há como desligá-lo.", 506.0);
+            note("No Windows 11, o Glint oculta o indicador do sistema quando reconhece a janela dele.", 506.0);
             return;
         }
         View::Lock(index) => {
