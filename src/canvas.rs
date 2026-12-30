@@ -201,8 +201,7 @@ impl Canvas {
         unsafe { self.target.DrawRoundedRectangle(&shape, &self.brush, line, None) };
     }
 
-    /// Shows what `paint` draws only inside a polygon.
-    pub fn within(&self, outline: &[Vector2], paint: impl FnOnce()) -> Result<()> {
+    fn geometry(&self, outline: &[Vector2]) -> Result<ID2D1PathGeometry> {
         unsafe {
             let geometry = self.target.GetFactory()?.CreatePathGeometry()?;
             let sink = geometry.Open()?;
@@ -210,6 +209,20 @@ impl Canvas {
             sink.AddLines(&outline[1..]);
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
+            Ok(geometry)
+        }
+    }
+
+    pub fn polygon(&self, outline: &[Vector2]) -> Result<()> {
+        let geometry = self.geometry(outline)?;
+        unsafe { self.target.FillGeometry(&geometry, &self.brush, None) };
+        Ok(())
+    }
+
+    /// Shows what `paint` draws only inside a polygon.
+    pub fn within(&self, outline: &[Vector2], paint: impl FnOnce()) -> Result<()> {
+        let geometry = self.geometry(outline)?;
+        unsafe {
             let mut layer = D2D1_LAYER_PARAMETERS {
                 contentBounds: area(-1e6, -1e6, 2e6, 2e6),
                 geometricMask: ManuallyDrop::new(Some(geometry.cast()?)),

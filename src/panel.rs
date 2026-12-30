@@ -9,7 +9,7 @@ use crate::{
     canvas::*,
     config::{self, Config, DISPLAY_MS, LIQUID_MS},
     layout::{self, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, State},
-    locks,
+    locks, osd,
     picker::*,
     update::{self, Version},
 };
@@ -23,6 +23,7 @@ use windows::{
     },
     core::*,
 };
+use windows_numerics::Vector2;
 
 const CLASS: PCWSTR = w!("GlintPanel");
 /// For the controls that are not buttons: the color areas and the font list.
@@ -75,13 +76,12 @@ pub const VOLUME_TAB: usize = 0;
 pub const BRIGHTNESS_TAB: usize = 1;
 pub const FIRST_LOCK_TAB: usize = 2;
 pub const TIME_TAB: usize = FIRST_LOCK_TAB + locks::NAMES.len();
-const ABOUT_TAB: usize = TIME_TAB + 1;
 
 // Control ids. 1 and 2 are Enter and Esc.
 const MENU: usize = 100;
 const TAB: usize = MENU + 1;
 
-const NATIVE: usize = TAB + ABOUT_TAB + 1;
+const NATIVE: usize = TAB + TIME_TAB + 1;
 const LAYOUT: usize = NATIVE + 1;
 const ACCENT: usize = LAYOUT + LAYOUTS.len();
 const SAME: usize = ACCENT + 1;
@@ -124,9 +124,7 @@ enum View {
     /// The settings of the lock key with this index.
     Lock(usize),
     Time,
-    About,
-    /// The answer to "Verificar atualizações", in front of the About tab.
-    Popup(Answer),
+
     /// Edits the color with this index, as in `Config::color`.
     Color(usize, Hsv),
     Font(FontPicker),
@@ -156,6 +154,8 @@ struct Ui {
     update: Update,
     /// Waits for the answer to "Verificar atualizações".
     checking: bool,
+    /// That answer, in front of the menu.
+    popup: Option<Answer>,
     /// The menu is open, or on its way there. It covers the tab, whose controls hide meanwhile.
     menu: bool,
     /// How much of the way the menu has come, from 0 to 1, and when it last moved.
@@ -175,9 +175,12 @@ impl Ui {
     }
 
     fn shows(&self, id: usize) -> bool {
+        if let Some(answer) = self.popup {
+            return answer.has(id);
+        }
         if self.covered() {
             // While it moves, there is only a picture of it.
-            return self.menu && self.slide >= 1.0 && id < NATIVE;
+            return self.menu && self.slide >= 1.0 && in_menu(id);
         }
         self.shows_in(&self.view, id)
     }
@@ -193,12 +196,26 @@ thread_local! {
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
     // Never borrow it across a call that sends messages: those come back to this window.
     static UI: RefCell<Ui> = RefCell::new(Ui {
-        view: View::Main, config: Config::load(), detecting: false, update: Update::None, checking: false,
+        view: View::Main, config: Config::load(), detecting: false, update: Update::None, checking: false, popup: None,
         menu: false, slide: 0.0, moved: Instant::now(),
     });
     static EDIT_FONT: Cell<HFONT> = Cell::default();
     static CARD_BRUSH: HBRUSH = unsafe { CreateSolidBrush(CARD) };
     static DRAGS_SCROLLBAR: Cell<bool> = const { Cell::new(false) };
+}
+
+fn in_menu(id: usize) -> bool {
+    id < NATIVE || [LINK, CHECK].contains(&id)
+}
+
+impl Answer {
+    /// Whether the pop-up has this button.
+    fn has(self, id: usize) -> bool {
+        match self {
+            Answer::Newer(_) => [NOT_NOW, UPDATE_NOW].contains(&id),
+            _ => id == CLOSE,
+        }
+    }
 }
 
 fn bounds(id: usize) -> D2D_RECT_F {
@@ -240,8 +257,8 @@ fn bounds(id: usize) -> D2D_RECT_F {
             area(r.left - 44.0, r.top + 2.0, 36.0, 36.0)
         }
 
-        LINK => area(LEFT, 304.0, CONTENT, 52.0),
-        CHECK => area(LEFT, 368.0, CONTENT, 44.0),
+        LINK => area(12.0, 582.0, MENU_WIDTH - 24.0, 28.0),
+        CHECK => area(12.0, 620.0, MENU_WIDTH - 24.0, 40.0),
         INSTALL => area(LEFT + CONTENT - 96.0, 643.0, 96.0, 26.0),
 
         NOT_NOW => area(POPUP.left + 24.0, POPUP.bottom - 60.0, 160.0, 36.0),
@@ -290,9 +307,7 @@ impl View {
                 id == MENU || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
             }
             View::Time => id == MENU || (DISPLAY..INSTALL).contains(&id),
-            View::About => id == MENU || [LINK, CHECK].contains(&id),
-            View::Popup(Answer::Newer(_)) => [NOT_NOW, UPDATE_NOW].contains(&id),
-            View::Popup(_) => id == CLOSE,
+
             View::Color(..) => (PAD..SEARCH).contains(&id) || id >= CANCEL,
             View::Font(_) => id >= SEARCH,
         }
@@ -302,6 +317,7 @@ impl View {
 /// The text that screen readers announce.
 fn caption(id: usize, ui: &Ui) -> String {
     let config = &ui.config;
+    let popup = || ui.popup.map_or(String::new(), |answer| message(answer).join(". "));
     let on_off = |name: &str, on| format!("{name}, {}", if on { "ligado" } else { "desligado" });
     match (id, &ui.view) {
         (MENU, _) if ui.menu => "Fechar o menu".into(),
@@ -347,15 +363,15 @@ fn caption(id: usize, ui: &Ui) -> String {
         (RESET_DISPLAY, _) => format!("Restaurar o tempo de exibição, {} ms", Config::default().display_ms),
         (RESET_LIQUID, _) => format!("Restaurar o tempo do líquido, {} ms", Config::default().liquid_ms),
         (INSTALL, _) => "Instalar a nova versão".into(),
-        // Only this text reaches a screen reader, so it has the whole tab.
+        // Only this text reaches a screen reader, so it has all that the menu tells about the program.
         (LINK, _) => {
             let version = update::name(update::current());
             format!("Glint {version}, de {AUTHOR}. Abrir o repositório, github.com/{}", update::REPOSITORY)
         }
         (CHECK, _) => check_name(ui).into(),
         (NOT_NOW, _) => "Cancelar".into(),
-        (UPDATE_NOW, View::Popup(answer)) => format!("{} Atualizar agora", message(*answer).join(". ")),
-        (CLOSE, View::Popup(answer)) => format!("{} OK", message(*answer).join(". ")),
+        (UPDATE_NOW, _) => format!("{} Atualizar agora", popup()),
+        (CLOSE, _) => format!("{} OK", popup()),
         (HEX | SEARCH, _) => String::new(),
         (PRESET..SEARCH, _) => format!("Sugestão {}", hex(COLORREF(PRESETS[id - PRESET]))),
         (LIST, View::Font(p)) => format!("Fontes, {}", p.family.map_or("nenhuma", |i| &p.families[i].name)),
@@ -392,7 +408,7 @@ fn tab_name(tab: usize) -> &'static str {
         VOLUME_TAB => "Volume",
         BRIGHTNESS_TAB => "Brilho",
         TIME_TAB => "Tempo",
-        ABOUT_TAB => "Sobre",
+
         _ => locks::NAMES[tab - FIRST_LOCK_TAB],
     }
 }
@@ -414,7 +430,7 @@ fn tab(view: &View) -> usize {
         View::Brightness => BRIGHTNESS_TAB,
         View::Lock(lock) => FIRST_LOCK_TAB + lock,
         View::Time => TIME_TAB,
-        View::About | View::Popup(_) => ABOUT_TAB,
+
         // The volume and the brightness have four colors, and each lock key has three.
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => index / COLOR_NAMES.len(),
@@ -473,7 +489,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
             lpszClassName: CLASS,
-            hIcon: ICON.get(),
+            hIcon: osd::icon(GetSystemMetrics(SM_CXICON)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         });
@@ -501,6 +517,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
             (work.left + work.right - width) / 2, work.top.max((work.top + work.bottom - height) / 2),
             width, height, None, None, Some(instance), None,
         )?;
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(ICON.get().0 as isize)));
         // Older versions of Windows keep their usual title bar.
         let dark = BOOL(1);
         _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
@@ -526,6 +543,10 @@ pub fn run(osd_window: HWND) -> Result<()> {
         // Show the focus ring only for whoever uses the keyboard.
         SendMessageW(hwnd, WM_CHANGEUISTATE, Some(WPARAM(UIS_INITIALIZE as usize)), None);
         _ = ShowWindow(hwnd, SW_SHOW);
+        // After an update, Windows may refuse the foreground. This still puts it above the other windows.
+        for order in [HWND_TOPMOST, HWND_NOTOPMOST] {
+            _ = SetWindowPos(hwnd, Some(order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
         _ = SetForegroundWindow(hwnd);
         open_view(hwnd, View::Main, LAYOUT + Config::load().layout);
         update::look(hwnd, false);
@@ -774,7 +795,7 @@ fn tab_view(tab: usize) -> View {
         VOLUME_TAB => View::Main,
         BRIGHTNESS_TAB => View::Brightness,
         TIME_TAB => View::Time,
-        ABOUT_TAB => View::About,
+
         _ => View::Lock(tab - FIRST_LOCK_TAB),
     }
 }
@@ -866,8 +887,15 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         NOT_NOW | CLOSE | UPDATE_NOW => {
-            open_view(hwnd, View::About, CHECK);
-            return if id == UPDATE_NOW { click(hwnd, INSTALL) } else { Ok(()) };
+            UI.with_borrow_mut(|ui| ui.popup = None);
+            if id == UPDATE_NOW {
+                // The menu covers the text that tells how it goes.
+                set_menu(hwnd, false);
+                return click(hwnd, INSTALL);
+            }
+            show_controls(hwnd, CHECK);
+            refresh(hwnd);
+            return Ok(());
         }
         LINK => {
             let address = HSTRING::from(format!("https://github.com/{}", update::REPOSITORY));
@@ -905,8 +933,7 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About => id,
-        View::Popup(_) => CHECK,
+        View::Main | View::Brightness | View::Lock(_) | View::Time => id,
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => COLOR + index % COLOR_NAMES.len(),
             Some(index) => LOCK_COLOR + index % 3,
@@ -1078,19 +1105,40 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
     canvas.place(1.0, (slide - 1.0) * MENU_WIDTH, 0.0);
     fill(canvas, area(0.0, 0.0, MENU_WIDTH, HEIGHT), 0.0, rgb(CARD));
     menu_icon(canvas, WHITE);
-    let header = |text: &str, weight, size, color, left, top| {
-        canvas.color(color, 1.0);
-        let mut font = Font::regular("Segoe UI");
-        font.weight = weight;
-        _ = canvas.text(text, &font, size, LEADING, area(left, top, MENU_WIDTH - left, 36.0));
-    };
-    header("Glint", DWRITE_FONT_WEIGHT_BOLD, 18.0, WHITE, LEFT + 38.0, 13.0);
-    // Lower, so that both stand on the same line.
-    header(&update::name(update::current()), DWRITE_FONT_WEIGHT_LIGHT, 13.0, GRAY, LEFT + 92.0, 15.0);
+    wordmark(canvas, LEFT + 38.0, 25.0, 14.0);
+    let mut light = Font::regular("Segoe UI");
+    light.weight = DWRITE_FONT_WEIGHT_LIGHT;
+    canvas.color(GRAY, 1.0);
+    // Stands on the same line as the name.
+    let version = area(LEFT + 116.0, 15.6, 80.0, 36.0);
+    _ = canvas.text(&update::name(update::current()), &light, 13.0, LEADING, version);
     for id in TAB..NATIVE {
         paint_button(canvas, ui, id, ODS_FLAGS(0));
     }
+    canvas.color(OFF, 1.0);
+    canvas.fill(LEFT, 524.0, MENU_WIDTH - 2.0 * LEFT, 1.0, 0.0);
+    let line = |value: &str, color, align, top| {
+        text(canvas, value, 12.0, color, align, area(LEFT, top, MENU_WIDTH - 2.0 * LEFT, 18.0));
+    };
+
+    line("Versão", GRAY, LEADING, 538.0);
+    line(&update::name(update::current()), WHITE, TRAILING, 538.0);
+    line("Autor", GRAY, LEADING, 560.0);
+    line(AUTHOR, WHITE, TRAILING, 560.0);
+    for id in [LINK, CHECK] {
+        paint_button(canvas, ui, id, ODS_FLAGS(0));
+    }
     canvas.place(1.0, 0.0, 0.0);
+
+    if let Some(answer) = ui.popup {
+        fade(canvas, area(0.0, 0.0, WIDTH, HEIGHT));
+        fill(canvas, POPUP, 16.0, rgb(CARD));
+        outline(canvas, POPUP, 16.0, OFF);
+        let [title, note] = message(answer);
+        let line = |top, height| area(POPUP.left, POPUP.top + top, POPUP.right - POPUP.left, height);
+        text(canvas, &title, 18.0, WHITE, CENTER, line(26.0, 28.0));
+        text(canvas, &note, 13.0, GRAY, CENTER, line(60.0, 22.0));
+    }
 }
 
 /// A picture of the controls of a tab, for when something covers it. The real ones are hidden then,
@@ -1105,6 +1153,45 @@ fn paint_controls(canvas: &Canvas, ui: &Ui, view: &View) {
     }
 }
 
+/// The name of the program as in its logo, with capitals of this height.
+fn wordmark(canvas: &Canvas, left: f32, top: f32, height: f32) {
+    // In the pixels of the original image, where the capitals go from 265 to 439.
+    let shape = |parts: &[&[(f32, f32)]]| {
+        let scale = height / 174.0;
+        let place = |&(x, y): &(f32, f32)| Vector2 { x: left + (x - 283.0) * scale, y: top + (y - 265.0) * scale };
+        _ = canvas.polygon(&parts.concat().iter().map(place).collect::<Vec<_>>());
+    };
+    // Part of an ellipse, with angles in degrees that go clockwise from the right.
+    let arc = |x: f32, y: f32, width: f32, height: f32, from: f32, to: f32| -> [(f32, f32); 13] {
+        std::array::from_fn(|i| {
+            let (sin, cos) = mix(from, to, i as f32 / 12.0).to_radians().sin_cos();
+            (x + width * cos, y + height * sin)
+        })
+    };
+    canvas.color(WHITE, 1.0);
+    shape(&[
+        &[(453.0, 265.0)], &arc(366.0, 352.0, 83.0, 87.0, 270.0, 90.0),
+        &[(458.0, 439.0), (458.0, 339.0), (377.0, 339.0), (377.0, 370.0), (425.0, 370.0), (425.0, 408.0)],
+        &arc(366.0, 352.0, 49.0, 56.0, 90.0, 270.0), &[(453.0, 296.0)],
+    ]);
+    shape(&[
+        &[(497.0, 265.0), (532.0, 265.0)], &arc(548.0, 392.0, 16.0, 16.0, 180.0, 90.0),
+        &[(641.0, 408.0), (641.0, 439.0)], &arc(540.0, 396.0, 43.0, 43.0, 90.0, 180.0),
+    ]);
+    shape(&[&[(674.0, 345.0), (709.0, 310.0), (709.0, 439.0), (674.0, 439.0)]]);
+    shape(&[
+        &[(751.0, 439.0)], &arc(773.0, 286.0, 22.0, 22.0, 180.0, 320.0),
+        &[(890.0, 390.0), (890.0, 265.0), (924.0, 265.0)], &arc(902.0, 418.0, 22.0, 22.0, 0.0, 140.0),
+        &[(785.0, 316.0), (785.0, 439.0)],
+    ]);
+    shape(&[&[
+        (955.0, 265.0), (1123.0, 265.0), (1123.0, 296.0), (1055.0, 296.0),
+        (1055.0, 439.0), (1020.0, 439.0), (1020.0, 296.0), (955.0, 296.0),
+    ]]);
+    canvas.color(SELECTED, 1.0);
+    shape(&[&[(674.0, 265.0), (709.0, 265.0), (709.0, 282.0), (674.0, 317.0)]]);
+}
+
 /// Three lines.
 fn menu_icon(canvas: &Canvas, color: Rgb) {
     let r = bounds(MENU);
@@ -1117,7 +1204,7 @@ fn menu_icon(canvas: &Canvas, color: Rgb) {
 fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
     fill(canvas, area(0.0, 0.0, WIDTH, HEIGHT), 0.0, rgb(BACKGROUND));
     let heading = |title, left, top| text(canvas, title, 13.0, GRAY, LEADING, area(left, top, 300.0, 24.0));
-    if ui.view.has(MENU) || matches!(ui.view, View::Popup(_)) {
+    if ui.view.has(MENU) {
         text(canvas, tab_name(tab(&ui.view)), 16.0, WHITE, LEADING, area(LEFT + 38.0, 14.0, 300.0, 36.0));
         let (status, color) = match ui.update {
             Update::None => (format!("Glint {}", update::name(update::current())), GRAY),
@@ -1177,34 +1264,6 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 240.0, CONTENT, 18.0));
             return;
         }
-        View::About | View::Popup(_) => {
-            fill(canvas, area(LEFT, 64.0, CONTENT, 100.0), 12.0, rgb(CARD));
-            // The same marks as in the icon.
-            for (i, half) in [6.0, 10.5, 15.0, 21.0].into_iter().enumerate() {
-                canvas.color(mix_rgb([1.0, 0.91, 0.78], SELECTED, 0.4 + i as f32 * 0.2), 1.0);
-                canvas.fill(LEFT + 24.0 + i as f32 * 12.0, 114.0 - half, 6.0, 2.0 * half, 3.0);
-            }
-            text(canvas, "Glint", 24.0, WHITE, LEADING, area(LEFT + 92.0, 82.0, 400.0, 34.0));
-            let about = "Indicador de volume, brilho e teclas para Windows";
-            text(canvas, about, 13.0, GRAY, LEADING, area(LEFT + 92.0, 118.0, 440.0, 22.0));
-            let version = update::name(update::current());
-            for (name, value, top) in [("Versão instalada", &*version, 176.0), ("Autor", AUTHOR, 240.0)] {
-                fill(canvas, area(LEFT, top, CONTENT, 52.0), 12.0, rgb(CARD));
-                text(canvas, name, 14.0, WHITE, LEADING, area(LEFT + 16.0, top, 200.0, 52.0));
-                text(canvas, value, 13.0, GRAY, TRAILING, area(LEFT, top, CONTENT - 16.0, 52.0));
-            }
-            if let View::Popup(answer) = ui.view {
-                paint_controls(canvas, ui, &View::About);
-                fade(canvas, area(0.0, 0.0, WIDTH, HEIGHT));
-                fill(canvas, POPUP, 16.0, rgb(CARD));
-                outline(canvas, POPUP, 16.0, OFF);
-                let [title, note] = message(answer);
-                let line = |top, height| area(POPUP.left, POPUP.top + top, POPUP.right - POPUP.left, height);
-                text(canvas, &title, 18.0, WHITE, CENTER, line(26.0, 28.0));
-                text(canvas, &note, 13.0, GRAY, CENTER, line(60.0, 22.0));
-            }
-            return;
-        }
         View::Color(index, _) if tab(&ui.view) > 0 => {
             &format!("{}: {}", tab_name(tab(&ui.view)), color_name(*index))
         }
@@ -1247,9 +1306,10 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let focused = has(ODS_FOCUS) && !has(ODS_NOFOCUSRECT);
     let on_card = matches!(
         id, TAB..NATIVE | PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID
+            | LINK | CHECK
     ) || id == MENU && ui.slide >= 1.0;
     fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
-    if ![ACCENT, SAME, INSTALL].contains(&id) && id >= NATIVE {
+    if ![ACCENT, SAME, INSTALL, CHECK].contains(&id) && id >= NATIVE {
         fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
     }
 
@@ -1351,13 +1411,19 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             text(canvas, "Cancelar", 13.0, WHITE, CENTER, r);
         }
         CHECK => {
-            text(canvas, check_name(ui), 14.0, WHITE, CENTER, r);
-            faded = ui.checking || matches!(ui.update, Update::Installing(_));
+            let (color, back) = if ui.checking || matches!(ui.update, Update::Installing(_)) {
+                (GRAY, PRESSED)
+            } else if has(ODS_SELECTED) {
+                (rgb(BACKGROUND), mix_rgb(SELECTED, [0.0; 3], 0.2))
+            } else {
+                (rgb(BACKGROUND), SELECTED)
+            };
+            fill(canvas, r, 12.0, back);
+            text(canvas, check_name(ui), 14.0, color, CENTER, r);
         }
         LINK => {
-            text(canvas, "Repositório", 14.0, WHITE, LEADING, area(x + 16.0, y, 200.0, height));
             let address = format!("github.com/{}", update::REPOSITORY);
-            text(canvas, &address, 13.0, SELECTED, TRAILING, area(x, y, width - 16.0, height));
+            text(canvas, &address, 12.0, SELECTED, LEADING, area(x + 16.0, y, width - 16.0, height));
         }
         INSTALL => {
             fill(canvas, r, 8.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
@@ -1467,7 +1533,7 @@ fn report(hwnd: HWND, result: Result<()>) {
 }
 
 fn command(hwnd: HWND, id: usize, code: u32) {
-    let picking = UI.with_borrow(|ui| matches!(ui.view, View::Color(..) | View::Font(_) | View::Popup(_)));
+    let picking = UI.with_borrow(|ui| matches!(ui.view, View::Color(..) | View::Font(_)));
     let id = match (id, code) {
         (HEX, EN_CHANGE) => {
             let current = UI.with_borrow_mut(|ui| match ui.view {
@@ -1502,8 +1568,9 @@ fn command(hwnd: HWND, id: usize, code: u32) {
             field @ (DISPLAY | LIQUID) => return report(hwnd, edit_time(hwnd, field, true)),
             focused => focused,
         },
+        // Esc leaves the pop-up, the menu or the picker, and then the panel.
+        (2, _) if UI.with_borrow(|ui| ui.popup.is_some()) => CLOSE,
         (2, _) if UI.with_borrow(|ui| ui.menu) => return set_menu(hwnd, false),
-        // Esc leaves the picker or the pop-up, and then the panel.
         (2, _) if picking => CANCEL,
         (2, _) => {
             unsafe { _ = DestroyWindow(hwnd) };
@@ -1550,6 +1617,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 Ok(())
             }));
         }
+        WM_LBUTTONDOWN if UI.with_borrow(|ui| ui.popup.is_some()) => {}
         WM_LBUTTONDOWN if UI.with_borrow(|ui| ui.menu) => {
             if lparam.0 as i16 as i32 >= px(MENU_WIDTH, unsafe { GetDpiForWindow(hwnd) }) {
                 set_menu(hwnd, false);
@@ -1609,12 +1677,11 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 (None, Some(old)) if answer.is_none() => set_update(hwnd, Update::Failed(old)),
                 _ => refresh(hwnd),
             }
-            // Whoever went to another tab meanwhile still sees a new version in the footer.
-            if let Some(answer) = answer
-                && UI.with_borrow(|ui| matches!(ui.view, View::About) && !ui.covered())
-            {
-                let focus = if new.is_some() { UPDATE_NOW } else { CLOSE };
-                open_view(hwnd, View::Popup(answer), focus);
+            // Whoever closed the menu meanwhile still sees a new version in the footer.
+            if answer.is_some() && UI.with_borrow(|ui| ui.menu && ui.slide >= 1.0) {
+                UI.with_borrow_mut(|ui| ui.popup = answer);
+                show_controls(hwnd, if new.is_some() { UPDATE_NOW } else { CLOSE });
+                refresh(hwnd);
             }
         }
         // The accent color of Windows changed.
@@ -1680,11 +1747,14 @@ mod tests {
     }
 
     #[test]
-    fn tabs_fit_in_the_menu() {
-        for id in MENU..NATIVE {
-            let r = bounds(id);
-            assert!(r.left > 0.0 && r.right < MENU_WIDTH && r.bottom < HEIGHT);
-            assert!(id == MENU || bounds(id - 1).bottom <= r.top);
+    fn menu_and_popup_hold_their_controls() {
+        let menu: Vec<_> = (MENU..=APPLY).filter(|&id| in_menu(id)).map(bounds).collect();
+        assert!(menu.iter().all(|r| r.left > 0.0 && r.right < MENU_WIDTH && r.bottom < HEIGHT));
+        assert!(menu.windows(2).all(|r| r[0].bottom <= r[1].top));
+        for answer in [Answer::Newer([1, 0, 0]), Answer::UpToDate] {
+            let popup: Vec<_> = (MENU..=APPLY).filter(|&id| answer.has(id)).map(bounds).collect();
+            assert!(popup.iter().all(|r| r.left > POPUP.left && r.right < POPUP.right && r.bottom < POPUP.bottom));
+            assert!(popup.windows(2).all(|r| r[0].right <= r[1].left));
         }
     }
 
@@ -1692,7 +1762,7 @@ mod tests {
     fn controls_fit_and_do_not_overlap() {
         let color = View::Color(0, Hsv::from_rgb(WHITE));
         let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
-        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, View::About, View::Popup(Answer::Newer([1, 0, 0])), View::Popup(Answer::UpToDate), color, font] {
+        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, color, font] {
             let all: Vec<_> = (MENU..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
             for (i, a) in all.iter().enumerate() {
                 assert!(a.left >= LEFT - 8.0 && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);

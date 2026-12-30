@@ -19,6 +19,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 ; [Code] closes the program itself, for the uninstaller too.
 CloseApplications=no
 SetupIconFile=icon.ico
+; Makes Windows load the icons again, in case an update changed them.
+ChangesAssociations=yes
 UninstallDisplayIcon={app}\icon.ico
 WizardStyle=modern
 OutputDir=..\dist
@@ -44,8 +46,8 @@ Root: HKCU; Subkey: "Software\Glint"; ValueType: none; Flags: dontcreatekey unin
 
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,Glint}"; Flags: nowait postinstall skipifsilent
-; An update from the panel is silent, and opens the program again.
-Filename: "{app}\{#Exe}"; Flags: nowait; Check: IsUpdate
+; An update from the panel is silent, and opens the program and its panel again.
+Filename: "{app}\{#Exe}"; Parameters: "--panel"; Flags: nowait; Check: IsUpdate
 
 [Code]
 function IsUpdate: Boolean;

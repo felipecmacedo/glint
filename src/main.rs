@@ -54,7 +54,7 @@ impl Drop for Endpoint {
 thread_local! {
     static ENDPOINT: RefCell<Option<Endpoint>> = const { RefCell::new(None) };
     static OSD: RefCell<Osd> = RefCell::new(Osd::new());
-    static ICON: Cell<HICON> = Cell::new(osd::icon().unwrap_or_default());
+    static ICON: Cell<HICON> = Cell::new(osd::icon(unsafe { GetSystemMetrics(SM_CXSMICON) }).unwrap_or_default());
     /// The last known states of the four lock keys.
     static LOCKS: Cell<[bool; 4]> = const { Cell::new([false; 4]) };
     static LISTENS_TO_BRIGHTNESS: Cell<bool> = const { Cell::new(false) };
@@ -363,6 +363,10 @@ fn main() -> Result<()> {
         listen(hwnd);
         tray(hwnd, NIM_ADD);
         update::look(hwnd, true);
+        // The installer asks for it after an update.
+        if std::env::args().any(|arg| arg == "--panel") {
+            open_panel();
+        }
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {

@@ -270,24 +270,27 @@ fn approach(value: &mut f32, target: f32, step: f32) -> bool {
     *value != target
 }
 
-/// Tray icon: four of the ticks from the first layout.
-pub fn icon() -> Result<HICON> {
-    let [start, end, ..] = Config::default().colors.map(rgb);
-    let mut pixels = [0u8; 32 * 32 * 4];
-    for (i, half) in [4, 7, 10, 14].into_iter().enumerate() {
-        let [r, g, b] = mix_rgb(start, end, 0.4 + i as f32 * 0.2).map(|c| (c * 255.0) as u8);
-        for y in 16 - half..16 + half {
-            for x in 2 + i * 8..6 + i * 8 {
-                pixels[(y * 32 + x) * 4..][..4].copy_from_slice(&[b, g, r, 255]);
-            }
-        }
-    }
-    unsafe { CreateIcon(None, 32, 32, 1, 32, [0u8; 32 * 4].as_ptr(), pixels.as_ptr()) }
+/// The icon of the installer, at `size` pixels.
+pub fn icon(size: i32) -> Result<HICON> {
+    let file = include_bytes!("../installer/icon.ico");
+    let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+    // After 6 bytes, 16 about each image, from the smallest to the largest. A width of 0 means 256.
+    let mut images = file[6..6 + file[4] as usize * 16].chunks(16).enumerate();
+    let last = file[4] as usize - 1;
+    let found = images.find(|(_, image)| image[0] == 0 || image[0] as i32 >= size).map_or(last, |(i, _)| i);
+    let entry = 6 + found * 16;
+    let image = &file[number(entry + 12)..][..number(entry + 8)];
+    unsafe { CreateIconFromResourceEx(image, true, 0x30000, size, size, LR_DEFAULTCOLOR) }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{approach, ease};
+    use super::{approach, ease, icon};
+
+    #[test]
+    fn icon_comes_in_every_size() {
+        assert!([16, 17, 32, 256, 300].into_iter().all(|size| icon(size).is_ok()));
+    }
 
     #[test]
     fn approach_takes_the_chosen_time() {
