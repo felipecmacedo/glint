@@ -13,7 +13,7 @@ use crate::{
     picker::*,
     update::{self, Version},
 };
-use std::{cell::{Cell, RefCell}, ops::RangeInclusive};
+use std::{cell::{Cell, RefCell}, ops::RangeInclusive, time::Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -40,6 +40,9 @@ const SIDE: f32 = LEFT + PAD_WIDTH + 16.0;
 const THUMB: f32 = 18.0;
 const ROW: f32 = 36.0;
 const LIST_PADDING: f32 = 8.0;
+const MENU_WIDTH: f32 = 232.0;
+const MENU_MS: f32 = 180.0;
+const MENU_TIMER: usize = 1;
 const POPUP: D2D_RECT_F = D2D_RECT_F { left: 122.0, top: 230.0, right: 498.0, bottom: 402.0 };
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
@@ -67,7 +70,7 @@ const PRESETS: [u32; 12] = [
     0xFFFFFF, 0x120F0E,
 ];
 
-// The tabs, from left to right.
+// The tabs, from top to bottom in the menu.
 pub const VOLUME_TAB: usize = 0;
 pub const BRIGHTNESS_TAB: usize = 1;
 pub const FIRST_LOCK_TAB: usize = 2;
@@ -75,7 +78,8 @@ pub const TIME_TAB: usize = FIRST_LOCK_TAB + locks::NAMES.len();
 const ABOUT_TAB: usize = TIME_TAB + 1;
 
 // Control ids. 1 and 2 are Enter and Esc.
-const TAB: usize = 100;
+const MENU: usize = 100;
+const TAB: usize = MENU + 1;
 
 const NATIVE: usize = TAB + ABOUT_TAB + 1;
 const LAYOUT: usize = NATIVE + 1;
@@ -152,9 +156,17 @@ struct Ui {
     update: Update,
     /// Waits for the answer to "Verificar atualizações".
     checking: bool,
+    /// The menu is open, or on its way there. It covers the tab, whose controls hide meanwhile.
+    menu: bool,
+    /// How much of the way the menu has come, from 0 to 1, and when it last moved.
+    slide: f32,
+    moved: Instant,
 }
 
 impl Ui {
+    fn covered(&self) -> bool {
+        self.menu || self.slide > 0.0
+    }
     fn latest(&self) -> Option<Version> {
         match self.update {
             Update::None => None,
@@ -163,6 +175,10 @@ impl Ui {
     }
 
     fn shows(&self, id: usize) -> bool {
+        if self.covered() {
+            // While it moves, there is only a picture of it.
+            return self.menu && self.slide >= 1.0 && id < NATIVE;
+        }
         self.shows_in(&self.view, id)
     }
 
@@ -178,6 +194,7 @@ thread_local! {
     // Never borrow it across a call that sends messages: those come back to this window.
     static UI: RefCell<Ui> = RefCell::new(Ui {
         view: View::Main, config: Config::load(), detecting: false, update: Update::None, checking: false,
+        menu: false, slide: 0.0, moved: Instant::now(),
     });
     static EDIT_FONT: Cell<HFONT> = Cell::default();
     static CARD_BRUSH: HBRUSH = unsafe { CreateSolidBrush(CARD) };
@@ -191,10 +208,8 @@ fn bounds(id: usize) -> D2D_RECT_F {
     };
     match id {
         NATIVE | ENABLED => area(LEFT, 64.0, CONTENT, 52.0),
-        TAB..NATIVE => {
-            let width = CONTENT / (NATIVE - TAB) as f32;
-            area(LEFT + (id - TAB) as f32 * width, 16.0, width, 34.0)
-        }
+        MENU => area(LEFT - 8.0, 14.0, 36.0, 36.0),
+        TAB..NATIVE => area(12.0, 64.0 + (id - TAB) as f32 * 44.0, MENU_WIDTH - 24.0, 40.0),
         LAYOUT..ACCENT => {
             let (column, row) = ((id - LAYOUT) % 3, (id - LAYOUT) / 3);
             third(column, 128.0 + row as f32 * (112.0 + GAP), 112.0)
@@ -264,18 +279,18 @@ impl View {
     fn has(&self, id: usize) -> bool {
         if id == INSTALL {
             // Below every tab, but not below the pickers.
-            return self.has(TAB);
+            return self.has(MENU);
         }
         match self {
-            View::Main => id <= RESET,
+            View::Main => id == MENU || (NATIVE..=RESET).contains(&id),
             View::Brightness => {
-                id < NATIVE || (LAYOUT..ACCENT).contains(&id) || (SAME..FONT).contains(&id) || id == ENABLED
+                id == MENU || (LAYOUT..ACCENT).contains(&id) || (SAME..FONT).contains(&id) || id == ENABLED
             }
             View::Lock(lock) => {
-                id < NATIVE || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
+                id == MENU || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
             }
-            View::Time => id < NATIVE || (DISPLAY..INSTALL).contains(&id),
-            View::About => id < NATIVE || [LINK, CHECK].contains(&id),
+            View::Time => id == MENU || (DISPLAY..INSTALL).contains(&id),
+            View::About => id == MENU || [LINK, CHECK].contains(&id),
             View::Popup(Answer::Newer(_)) => [NOT_NOW, UPDATE_NOW].contains(&id),
             View::Popup(_) => id == CLOSE,
             View::Color(..) => (PAD..SEARCH).contains(&id) || id >= CANCEL,
@@ -289,6 +304,8 @@ fn caption(id: usize, ui: &Ui) -> String {
     let config = &ui.config;
     let on_off = |name: &str, on| format!("{name}, {}", if on { "ligado" } else { "desligado" });
     match (id, &ui.view) {
+        (MENU, _) if ui.menu => "Fechar o menu".into(),
+        (MENU, _) => "Abrir o menu".into(),
         (TAB..NATIVE, view) => {
             let selected = if id - TAB == tab(view) { ", selecionado" } else { "" };
             format!("{}{selected}", tab_name(id - TAB))
@@ -489,7 +506,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
         _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
         _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &BACKGROUND as *const _ as _, 4);
 
-        for id in TAB..=APPLY {
+        for id in MENU..=APPLY {
             let (class, style) = match id {
                 PAD | HUE | LIST => (SURFACE_CLASS, 0),
                 HEX => (w!("EDIT"), ES_AUTOHSCROLL | ES_UPPERCASE),
@@ -562,7 +579,7 @@ fn place_controls(hwnd: HWND) {
             -px(14.0, dpi), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"),
         );
-        for id in TAB..=APPLY {
+        for id in MENU..=APPLY {
             let r = px_rect(bounds(id), dpi);
             _ = MoveWindow(control(hwnd, id), r.left, r.top, r.right - r.left, r.bottom - r.top, true);
         }
@@ -582,24 +599,59 @@ fn open_view(hwnd: HWND, view: View, focus: usize) {
         ui.detecting = false;
     });
     CANVAS.set(None);
+    unsafe { _ = SetWindowTextW(control(hwnd, SEARCH), w!("")) };
+    show_controls(hwnd, focus);
+}
+
+/// Shows the controls that belong on screen now, and focuses one of them.
+fn show_controls(hwnd: HWND, focus: usize) {
     unsafe {
-        _ = SetWindowTextW(control(hwnd, SEARCH), w!(""));
         let shown = |id| UI.with_borrow(|ui| ui.shows(id));
         // Show first and hide last, so that the focus always has somewhere to be.
-        for id in (TAB..=APPLY).filter(|&id| shown(id)) {
+        for id in (MENU..=APPLY).filter(|&id| shown(id)) {
             _ = ShowWindow(control(hwnd, id), SW_SHOWNA);
         }
-        _ = SetFocus(Some(control(hwnd, focus)));
-        for id in (TAB..=APPLY).filter(|&id| !shown(id)) {
+        _ = SetFocus(Some(if shown(focus) { control(hwnd, focus) } else { hwnd }));
+        for id in (MENU..=APPLY).filter(|&id| !shown(id)) {
             _ = ShowWindow(control(hwnd, id), SW_HIDE);
         }
     }
     refresh(hwnd);
 }
 
+/// Slides the menu in or out.
+fn set_menu(hwnd: HWND, open: bool) {
+    UI.with_borrow_mut(|ui| {
+        ui.menu = open;
+        ui.moved = Instant::now();
+        // Covered from the start, so that the controls hide before anything moves.
+        ui.slide = ui.slide.max(f32::EPSILON);
+    });
+    show_controls(hwnd, MENU);
+    unsafe { SetTimer(Some(hwnd), MENU_TIMER, 10, None) };
+}
+
+fn move_menu(hwnd: HWND) {
+    let focus = UI.with_borrow_mut(|ui| {
+        let step = ui.moved.elapsed().as_secs_f32() * 1000.0 / MENU_MS;
+        ui.moved = Instant::now();
+        ui.slide = (ui.slide + if ui.menu { step } else { -step }).clamp(0.0, 1.0);
+        let arrived = ui.slide == if ui.menu { 1.0 } else { 0.0 };
+        arrived.then(|| if ui.menu { TAB + tab(&ui.view) } else { MENU })
+    });
+    unsafe {
+        if let Some(focus) = focus {
+            _ = KillTimer(Some(hwnd), MENU_TIMER);
+            show_controls(hwnd, focus);
+            refresh(hwnd);
+        }
+        _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 /// Updates the texts and draws everything again.
 fn refresh(hwnd: HWND) {
-    update_captions(hwnd, TAB..=APPLY);
+    update_captions(hwnd, MENU..=APPLY);
     update_hex(hwnd);
     for id in [DISPLAY, LIQUID] {
         let current = UI.with_borrow_mut(|ui| *time(&mut ui.config, id).0);
@@ -702,14 +754,14 @@ fn edit_font(hwnd: HWND, change: impl FnOnce(&mut FontPicker) -> Result<()>) -> 
 }
 
 fn set_update(hwnd: HWND, update: Update) {
-    let (tab, shown) = UI.with_borrow_mut(|ui| {
+    let shown = UI.with_borrow_mut(|ui| {
         ui.update = update;
-        (tab(&ui.view), ui.shows(INSTALL))
+        ui.shows(INSTALL)
     });
     unsafe {
         let button = control(hwnd, INSTALL);
         if !shown && GetFocus() == button {
-            _ = SetFocus(Some(control(hwnd, TAB + tab)));
+            _ = SetFocus(Some(control(hwnd, MENU)));
         }
         _ = ShowWindow(button, if shown { SW_SHOWNA } else { SW_HIDE });
     }
@@ -742,8 +794,13 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
     let mut config = UI.with_borrow(|ui| ui.config);
     let current = UI.with_borrow(|ui| tab(&ui.view));
     match id {
+        MENU => {
+            set_menu(hwnd, !UI.with_borrow(|ui| ui.menu));
+            return Ok(());
+        }
         TAB..NATIVE => {
             open_view(hwnd, tab_view(id - TAB), id);
+            set_menu(hwnd, false);
             return Ok(());
         }
         NATIVE => config.native_volume = !config.native_volume,
@@ -848,7 +905,8 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About | View::Popup(_) => id,
+        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About => id,
+        View::Popup(_) => CHECK,
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => COLOR + index % COLOR_NAMES.len(),
             Some(index) => LOCK_COLOR + index % 3,
@@ -1009,9 +1067,49 @@ fn fade(canvas: &Canvas, r: D2D_RECT_F) {
 }
 
 fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
+    paint_view(canvas, ui, focus);
+    if !ui.covered() {
+        return;
+    }
+    paint_controls(canvas, ui, &ui.view);
+    let slide = 1.0 - (1.0 - ui.slide).powi(3);
+    canvas.color(rgb(BACKGROUND), 0.6 * slide);
+    canvas.fill(0.0, 0.0, WIDTH, HEIGHT, 0.0);
+    canvas.place(1.0, (slide - 1.0) * MENU_WIDTH, 0.0);
+    fill(canvas, area(0.0, 0.0, MENU_WIDTH, HEIGHT), 0.0, rgb(CARD));
+    menu_icon(canvas);
+    for id in TAB..NATIVE {
+        paint_button(canvas, ui, id, ODS_FLAGS(0));
+    }
+    canvas.place(1.0, 0.0, 0.0);
+}
+
+/// A picture of the controls of a tab, for when something covers it. The real ones are hidden then,
+/// so that nothing reaches them.
+fn paint_controls(canvas: &Canvas, ui: &Ui, view: &View) {
+    for id in (MENU..PAD).filter(|&id| ui.shows_in(view, id)) {
+        match id {
+            DISPLAY => text(canvas, &ui.config.display_ms.to_string(), 14.0, WHITE, TRAILING, bounds(id)),
+            LIQUID => text(canvas, &ui.config.liquid_ms.to_string(), 14.0, WHITE, TRAILING, bounds(id)),
+            _ => paint_button(canvas, ui, id, ODS_FLAGS(0)),
+        }
+    }
+}
+
+/// Three lines.
+fn menu_icon(canvas: &Canvas) {
+    let r = bounds(MENU);
+    canvas.color(WHITE, 1.0);
+    for i in 0..3 {
+        canvas.fill(r.left + 9.0, r.top + 11.0 + i as f32 * 6.0, 18.0, 2.0, 1.0);
+    }
+}
+
+fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
     fill(canvas, area(0.0, 0.0, WIDTH, HEIGHT), 0.0, rgb(BACKGROUND));
     let heading = |title, left, top| text(canvas, title, 13.0, GRAY, LEADING, area(left, top, 300.0, 24.0));
-    if ui.view.has(TAB) || matches!(ui.view, View::Popup(_)) {
+    if ui.view.has(MENU) || matches!(ui.view, View::Popup(_)) {
+        text(canvas, tab_name(tab(&ui.view)), 16.0, WHITE, LEADING, area(LEFT + 38.0, 14.0, 300.0, 36.0));
         let (status, color) = match ui.update {
             Update::None => (format!("Glint {}", update::name(update::current())), GRAY),
             Update::Available(new) => (format!("Nova versão disponível: {}", update::name(new)), WHITE),
@@ -1087,10 +1185,7 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
                 text(canvas, value, 13.0, GRAY, TRAILING, area(LEFT, top, CONTENT - 16.0, 52.0));
             }
             if let View::Popup(answer) = ui.view {
-                // The controls of the tab are hidden, so that nothing reaches them. Only their picture stays.
-                for id in (TAB..=CHECK).filter(|&id| ui.shows_in(&View::About, id)) {
-                    paint_button(canvas, ui, id, ODS_FLAGS(0));
-                }
+                paint_controls(canvas, ui, &View::About);
                 fade(canvas, area(0.0, 0.0, WIDTH, HEIGHT));
                 fill(canvas, POPUP, 16.0, rgb(CARD));
                 outline(canvas, POPUP, 16.0, OFF);
@@ -1140,9 +1235,11 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let r = bounds(id);
     let (x, y, width, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
     let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
-    let on_card = matches!(id, PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID);
+    let on_card = matches!(
+        id, TAB..NATIVE | PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID
+    ) || id == MENU && ui.slide >= 1.0;
     fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
-    if ![ACCENT, SAME, INSTALL].contains(&id) && (id >= NATIVE || id - TAB == tab(&ui.view)) {
+    if ![ACCENT, SAME, INSTALL].contains(&id) && id >= NATIVE {
         fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
     }
 
@@ -1178,9 +1275,19 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         toggle(canvas, x + width - 46.0, y + 5.0, on);
     };
     match id {
+        MENU => {
+            if has(ODS_SELECTED) {
+                fill(canvas, r, 12.0, PRESSED);
+            }
+            menu_icon(canvas);
+        }
         TAB..NATIVE => {
-            let color = if id - TAB == tab(&ui.view) { WHITE } else { GRAY };
-            text(canvas, tab_name(id - TAB), 13.0, color, CENTER, r);
+            let selected = id - TAB == tab(&ui.view);
+            if selected || has(ODS_SELECTED) {
+                fill(canvas, r, 12.0, PRESSED);
+            }
+            let color = if selected { WHITE } else { GRAY };
+            text(canvas, tab_name(id - TAB), 14.0, color, LEADING, area(x + 16.0, y, width - 16.0, height));
         }
         ENABLED if tab(&ui.view) == BRIGHTNESS_TAB => switch("Mostrar o brilho", config.brightness.enabled),
         ENABLED => switch(&*format!("Mostrar o {}", locks::NAMES[lock_index]), lock.enabled),
@@ -1388,6 +1495,7 @@ fn command(hwnd: HWND, id: usize, code: u32) {
             field @ (DISPLAY | LIQUID) => return report(hwnd, edit_time(hwnd, field, true)),
             focused => focused,
         },
+        (2, _) if UI.with_borrow(|ui| ui.menu) => return set_menu(hwnd, false),
         // Esc leaves the picker or the pop-up, and then the panel.
         (2, _) if picking => CANCEL,
         (2, _) => {
@@ -1435,9 +1543,15 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 Ok(())
             }));
         }
+        WM_LBUTTONDOWN if UI.with_borrow(|ui| ui.menu) => {
+            if lparam.0 as i16 as i32 >= px(MENU_WIDTH, unsafe { GetDpiForWindow(hwnd) }) {
+                set_menu(hwnd, false);
+            }
+        }
+        WM_TIMER if wparam.0 == MENU_TIMER => move_menu(hwnd),
         WM_LBUTTONDOWN => unsafe {
             // The whole card of a text field takes the click, not only its text.
-            for input in FIELDS.into_iter().filter(|&id| UI.with_borrow(|ui| ui.view.has(id))) {
+            for input in FIELDS.into_iter().filter(|&id| UI.with_borrow(|ui| ui.shows(id))) {
                 let r = px_rect(field(input), GetDpiForWindow(hwnd));
                 let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
                 if (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y) {
@@ -1445,7 +1559,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                 }
             }
         },
-        WM_SETCURSOR if (TAB..=APPLY).contains(&(unsafe { GetDlgCtrlID(HWND(wparam.0 as _)) } as usize)) => unsafe {
+        WM_SETCURSOR if (MENU..=APPLY).contains(&(unsafe { GetDlgCtrlID(HWND(wparam.0 as _)) } as usize)) => unsafe {
             if FIELDS.contains(&(GetDlgCtrlID(HWND(wparam.0 as _)) as usize)) {
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             }
@@ -1490,7 +1604,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             }
             // Whoever went to another tab meanwhile still sees a new version in the footer.
             if let Some(answer) = answer
-                && UI.with_borrow(|ui| matches!(ui.view, View::About))
+                && UI.with_borrow(|ui| matches!(ui.view, View::About) && !ui.covered())
             {
                 let focus = if new.is_some() { UPDATE_NOW } else { CLOSE };
                 open_view(hwnd, View::Popup(answer), focus);
@@ -1559,15 +1673,23 @@ mod tests {
     }
 
     #[test]
+    fn tabs_fit_in_the_menu() {
+        for id in MENU..NATIVE {
+            let r = bounds(id);
+            assert!(r.left > 0.0 && r.right < MENU_WIDTH && r.bottom < HEIGHT);
+            assert!(id == MENU || bounds(id - 1).bottom <= r.top);
+        }
+    }
+
+    #[test]
     fn controls_fit_and_do_not_overlap() {
         let color = View::Color(0, Hsv::from_rgb(WHITE));
         let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
         for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, View::About, View::Popup(Answer::Newer([1, 0, 0])), View::Popup(Answer::UpToDate), color, font] {
-            let all: Vec<_> = (TAB..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
+            let all: Vec<_> = (MENU..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
             for (i, a) in all.iter().enumerate() {
-                assert!(a.left >= LEFT && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);
+                assert!(a.left >= LEFT - 8.0 && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);
                 for b in &all[i + 1..] {
-                    // The tabs touch, give or take the rounding of f32.
                     assert!(a.right <= b.left + 0.01 || b.right <= a.left + 0.01 || a.bottom <= b.top || b.bottom <= a.top);
                 }
             }

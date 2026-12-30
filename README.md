@@ -24,7 +24,7 @@ Requer Windows 10 ou 11 de 64 bits.
 
 Execute o instalador `Glint-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
 
-**Para atualizar**, clique em **Instalar** no rodapé do painel quando houver uma versão nova, ou em **Verificar atualizações** na aba **Sobre**. O Glint baixa o instalador daqui do GitHub, atualiza e abre de novo, mantendo suas configurações. Na versão 0.5.0, que ainda não tem esse botão, baixe o instalador novo e execute por cima, sem desinstalar.
+**Para atualizar**, clique em **Instalar** no rodapé do painel quando houver uma versão nova, ou em **Verificar atualizações** em **Sobre**, no menu ☰ do painel. O Glint baixa o instalador daqui do GitHub, atualiza e abre de novo, mantendo suas configurações. Na versão 0.5.0, que ainda não tem esse botão, baixe o instalador novo e execute por cima, sem desinstalar.
 
 Para saber se há uma versão nova, o Glint consulta a página de releases no GitHub uma vez por dia, ao abrir o painel e quando você pede. Nenhum dado seu é enviado.
 
@@ -43,7 +43,7 @@ O indicador aparece quando o brilho da tela de um notebook muda. Monitores exter
 
 ### Sobre o Fn Lock
 
-O Windows não informa o estado do Fn Lock. Alguns teclados enviam um sinal que o programa consegue reconhecer: na aba **Fn Lock**, clique em **Detectar** e pressione a tecla. Se nada acontecer, o seu teclado trata a tecla internamente e não há como exibi-la.
+O Windows não informa o estado do Fn Lock. Alguns teclados enviam um sinal que o programa consegue reconhecer: em **Fn Lock**, no menu ☰ do painel, clique em **Detectar** e pressione a tecla. Se nada acontecer, o seu teclado trata a tecla internamente e não há como exibi-la.
 
 ## Compilar
 
