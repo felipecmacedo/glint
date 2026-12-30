@@ -11,7 +11,7 @@ Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele sub
 - **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
 - **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
 - **Efeito de líquido:** o ícone da tecla enche ao ativar e esvazia ao desativar.
-- **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela e quanto o líquido leva para encher ou esvaziar.
+- **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela e quanto o líquido leva para encher ou esvaziar. Cada um tem um botão para voltar ao padrão.
 - **Volume do Windows, se preferir:** você pode manter o indicador original e usar só os das teclas.
 - **Atualizações pelo próprio painel:** o Glint avisa quando há uma versão nova.
 - **Início automático com o Windows.**
@@ -24,9 +24,9 @@ Requer Windows 10 ou 11 de 64 bits.
 
 Execute o instalador `Glint-Setup-<versão>.exe`. Ele instala apenas para o seu usuário e não pede permissão de administrador. Se ainda não houver um instalador publicado, veja [como compilar](#compilar).
 
-**Para atualizar**, clique em **Instalar** no rodapé do painel quando houver uma versão nova. O Glint baixa o instalador daqui do GitHub, atualiza e abre de novo, mantendo suas configurações. Na versão 0.5.0, que ainda não tem esse botão, baixe o instalador novo e execute por cima, sem desinstalar.
+**Para atualizar**, clique em **Instalar** no rodapé do painel quando houver uma versão nova, ou em **Verificar atualizações** na aba **Sobre**. O Glint baixa o instalador daqui do GitHub, atualiza e abre de novo, mantendo suas configurações. Na versão 0.5.0, que ainda não tem esse botão, baixe o instalador novo e execute por cima, sem desinstalar.
 
-Para saber se há uma versão nova, o Glint consulta a página de releases no GitHub uma vez por dia e ao abrir o painel. Nenhum dado seu é enviado.
+Para saber se há uma versão nova, o Glint consulta a página de releases no GitHub uma vez por dia, ao abrir o painel e quando você pede. Nenhum dado seu é enviado.
 
 ## Como usar
 

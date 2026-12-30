@@ -12,6 +12,10 @@ pub const REPOSITORY: &str = "felipecmacedo/glint";
 /// An installer is about 2 MB. Anything much larger is not one.
 const MAX_SIZE: usize = 100 << 20;
 
+// What WPARAM of WM_UPDATE says when it answers `check`. Otherwise it is 0.
+pub const CHECKED: usize = 1;
+pub const CHECK_FAILED: usize = 2;
+
 pub type Version = [u16; 3];
 
 pub fn current() -> Version {
@@ -45,13 +49,23 @@ pub fn look(hwnd: HWND, again: bool) {
             if let Ok(version) = latest()
                 && version > current()
             {
-                post(hwnd, Some(version));
+                post(hwnd, 0, Some(version));
             }
             if !again {
                 break;
             }
             std::thread::sleep(Duration::from_secs(24 * 60 * 60));
         }
+    });
+}
+
+/// Looks because the user asked, so it always answers: WM_UPDATE with CHECKED and the newer
+/// version, if any, or with CHECK_FAILED.
+pub fn check(hwnd: HWND) {
+    let hwnd = hwnd.0 as isize;
+    std::thread::spawn(move || match latest() {
+        Ok(version) => post(hwnd, CHECKED, Some(version).filter(|&v| v > current())),
+        Err(_) => post(hwnd, CHECK_FAILED, None),
     });
 }
 
@@ -67,14 +81,14 @@ pub fn install(hwnd: HWND, version: Version) {
                 .map_err(|_| Error::from(E_FAIL))
         });
         if started.is_err() {
-            post(hwnd, None);
+            post(hwnd, 0, None);
         }
     });
 }
 
-fn post(hwnd: isize, version: Option<Version>) {
+fn post(hwnd: isize, reason: usize, version: Option<Version>) {
     let packed = version.map_or(0, |v| v.iter().fold(0, |all, &part| all << 16 | part as isize));
-    unsafe { _ = PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(0), LPARAM(packed)) };
+    unsafe { _ = PostMessageW(Some(HWND(hwnd as _)), WM_UPDATE, WPARAM(reason), LPARAM(packed)) };
 }
 
 /// The version in a WM_UPDATE.

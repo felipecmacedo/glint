@@ -40,6 +40,7 @@ const SIDE: f32 = LEFT + PAD_WIDTH + 16.0;
 const THUMB: f32 = 18.0;
 const ROW: f32 = 36.0;
 const LIST_PADDING: f32 = 8.0;
+const POPUP: D2D_RECT_F = D2D_RECT_F { left: 122.0, top: 230.0, right: 498.0, bottom: 402.0 };
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0);
 
@@ -90,9 +91,17 @@ const LOCK_COLOR: usize = LOCK_STYLE + LOCK_STYLES.len();
 const DETECT: usize = LOCK_COLOR + LOCK_COLOR_NAMES.len();
 const DISPLAY: usize = DETECT + 1;
 const LIQUID: usize = DISPLAY + 1;
-const INSTALL: usize = LIQUID + 1;
+/// Restore the default of the time field with the same distance from DISPLAY.
+const RESET_DISPLAY: usize = LIQUID + 1;
+const RESET_LIQUID: usize = RESET_DISPLAY + 1;
+const INSTALL: usize = RESET_LIQUID + 1;
 const LINK: usize = INSTALL + 1;
-const PAD: usize = LINK + 1;
+const CHECK: usize = LINK + 1;
+// The buttons of the pop-up.
+const NOT_NOW: usize = CHECK + 1;
+const UPDATE_NOW: usize = NOT_NOW + 1;
+const CLOSE: usize = UPDATE_NOW + 1;
+const PAD: usize = CLOSE + 1;
 const HUE: usize = PAD + 1;
 const HEX: usize = HUE + 1;
 const PRESET: usize = HEX + 1;
@@ -112,9 +121,18 @@ enum View {
     Lock(usize),
     Time,
     About,
+    /// The answer to "Verificar atualizações", in front of the About tab.
+    Popup(Answer),
     /// Edits the color with this index, as in `Config::color`.
     Color(usize, Hsv),
     Font(FontPicker),
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    Newer(Version),
+    UpToDate,
+    Failed,
 }
 
 enum Update {
@@ -132,6 +150,8 @@ struct Ui {
     /// Waits for the user to press Fn Lock.
     detecting: bool,
     update: Update,
+    /// Waits for the answer to "Verificar atualizações".
+    checking: bool,
 }
 
 impl Ui {
@@ -143,8 +163,12 @@ impl Ui {
     }
 
     fn shows(&self, id: usize) -> bool {
+        self.shows_in(&self.view, id)
+    }
+
+    fn shows_in(&self, view: &View, id: usize) -> bool {
         let install = matches!(self.update, Update::Available(_) | Update::Failed(_));
-        self.view.has(id) && (id != INSTALL || install)
+        view.has(id) && (id != INSTALL || install)
     }
 }
 
@@ -153,7 +177,7 @@ thread_local! {
     static CANVAS: RefCell<Option<Canvas>> = const { RefCell::new(None) };
     // Never borrow it across a call that sends messages: those come back to this window.
     static UI: RefCell<Ui> = RefCell::new(Ui {
-        view: View::Main, config: Config::load(), detecting: false, update: Update::None,
+        view: View::Main, config: Config::load(), detecting: false, update: Update::None, checking: false,
     });
     static EDIT_FONT: Cell<HFONT> = Cell::default();
     static CARD_BRUSH: HBRUSH = unsafe { CreateSolidBrush(CARD) };
@@ -196,8 +220,18 @@ fn bounds(id: usize) -> D2D_RECT_F {
             area(r.left + 12.0, r.top + 10.0, 52.0, 20.0)
         }
 
+        RESET_DISPLAY | RESET_LIQUID => {
+            let r = field(id - RESET_DISPLAY + DISPLAY);
+            area(r.left - 44.0, r.top + 2.0, 36.0, 36.0)
+        }
+
         LINK => area(LEFT, 304.0, CONTENT, 52.0),
+        CHECK => area(LEFT, 368.0, CONTENT, 44.0),
         INSTALL => area(LEFT + CONTENT - 96.0, 643.0, 96.0, 26.0),
+
+        NOT_NOW => area(POPUP.left + 24.0, POPUP.bottom - 60.0, 160.0, 36.0),
+        UPDATE_NOW => area(POPUP.right - 184.0, POPUP.bottom - 60.0, 160.0, 36.0),
+        CLOSE => area((WIDTH - 160.0) / 2.0, POPUP.bottom - 60.0, 160.0, 36.0),
 
         PAD => area(LEFT, PICKER_TOP, PAD_WIDTH, 276.0),
         HUE => area(LEFT, 520.0, PAD_WIDTH, 28.0),
@@ -240,8 +274,10 @@ impl View {
             View::Lock(lock) => {
                 id < NATIVE || id == SAME || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
             }
-            View::Time => id < NATIVE || [DISPLAY, LIQUID].contains(&id),
-            View::About => id < NATIVE || id == LINK,
+            View::Time => id < NATIVE || (DISPLAY..INSTALL).contains(&id),
+            View::About => id < NATIVE || [LINK, CHECK].contains(&id),
+            View::Popup(Answer::Newer(_)) => [NOT_NOW, UPDATE_NOW].contains(&id),
+            View::Popup(_) => id == CLOSE,
             View::Color(..) => (PAD..SEARCH).contains(&id) || id >= CANCEL,
             View::Font(_) => id >= SEARCH,
         }
@@ -291,12 +327,18 @@ fn caption(id: usize, ui: &Ui) -> String {
         }
         (HUE, View::Color(_, c)) => format!("Matiz {:.0} graus", c.hue * 360.0),
 
+        (RESET_DISPLAY, _) => format!("Restaurar o tempo de exibição, {} ms", Config::default().display_ms),
+        (RESET_LIQUID, _) => format!("Restaurar o tempo do líquido, {} ms", Config::default().liquid_ms),
         (INSTALL, _) => "Instalar a nova versão".into(),
         // Only this text reaches a screen reader, so it has the whole tab.
         (LINK, _) => {
             let version = update::name(update::current());
             format!("Glint {version}, de {AUTHOR}. Abrir o repositório, github.com/{}", update::REPOSITORY)
         }
+        (CHECK, _) => check_name(ui).into(),
+        (NOT_NOW, _) => "Cancelar".into(),
+        (UPDATE_NOW, View::Popup(answer)) => format!("{} Atualizar agora", message(*answer).join(". ")),
+        (CLOSE, View::Popup(answer)) => format!("{} OK", message(*answer).join(". ")),
         (HEX | SEARCH, _) => String::new(),
         (PRESET..SEARCH, _) => format!("Sugestão {}", hex(COLORREF(PRESETS[id - PRESET]))),
         (LIST, View::Font(p)) => format!("Fontes, {}", p.family.map_or("nenhuma", |i| &p.families[i].name)),
@@ -305,6 +347,26 @@ fn caption(id: usize, ui: &Ui) -> String {
         (CANCEL, _) => "Cancelar".into(),
         (APPLY, _) => "Aplicar".into(),
         _ => String::new(),
+    }
+}
+
+fn check_name(ui: &Ui) -> &'static str {
+    if ui.checking { "Verificando…" } else { "Verificar atualizações" }
+}
+
+/// The title and the text of the pop-up.
+fn message(answer: Answer) -> [String; 2] {
+    let current = update::name(update::current());
+    match answer {
+        Answer::Newer(new) => {
+            ["Nova atualização disponível".into(), format!("Versão {}. Você tem a {current}.", update::name(new))]
+        }
+        Answer::UpToDate => {
+            ["Sem atualizações disponíveis".into(), format!("Você já tem a versão mais recente, {current}.")]
+        }
+        Answer::Failed => {
+            ["Não foi possível verificar".into(), "Confira sua conexão com a internet e tente de novo.".into()]
+        }
     }
 }
 
@@ -335,7 +397,7 @@ fn tab(view: &View) -> usize {
         View::Brightness => BRIGHTNESS_TAB,
         View::Lock(lock) => FIRST_LOCK_TAB + lock,
         View::Time => TIME_TAB,
-        View::About => ABOUT_TAB,
+        View::About | View::Popup(_) => ABOUT_TAB,
         // The volume and the brightness have four colors, and each lock key has three.
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => index / COLOR_NAMES.len(),
@@ -578,7 +640,8 @@ fn edit_time(hwnd: HWND, id: usize, finished: bool) -> Result<()> {
         config.save()?;
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(TIME_TAB), LPARAM(0))? };
     }
-    if finished {
+    // Also when saved, because the button beside the field shows whether the time is the default.
+    if finished || config.is_some() {
         refresh(hwnd);
     }
     Ok(())
@@ -724,12 +787,30 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         ACCENT => config.accent = !config.accent,
+        RESET_DISPLAY => config.display_ms = Config::default().display_ms,
+        RESET_LIQUID => config.liquid_ms = Config::default().liquid_ms,
         INSTALL => {
             if let Some(version) = UI.with_borrow(Ui::latest) {
                 set_update(hwnd, Update::Installing(version));
                 update::install(hwnd, version);
             }
             return Ok(());
+        }
+        CHECK => {
+            let start = UI.with_borrow_mut(|ui| {
+                let idle = !ui.checking && !matches!(ui.update, Update::Installing(_));
+                ui.checking |= idle;
+                idle
+            });
+            if start {
+                update::check(hwnd);
+                refresh(hwnd);
+            }
+            return Ok(());
+        }
+        NOT_NOW | CLOSE | UPDATE_NOW => {
+            open_view(hwnd, View::About, CHECK);
+            return if id == UPDATE_NOW { click(hwnd, INSTALL) } else { Ok(()) };
         }
         LINK => {
             let address = HSTRING::from(format!("https://github.com/{}", update::REPOSITORY));
@@ -767,7 +848,7 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About => id,
+        View::Main | View::Brightness | View::Lock(_) | View::Time | View::About | View::Popup(_) => id,
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => COLOR + index % COLOR_NAMES.len(),
             Some(index) => LOCK_COLOR + index % 3,
@@ -930,7 +1011,7 @@ fn fade(canvas: &Canvas, r: D2D_RECT_F) {
 fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
     fill(canvas, area(0.0, 0.0, WIDTH, HEIGHT), 0.0, rgb(BACKGROUND));
     let heading = |title, left, top| text(canvas, title, 13.0, GRAY, LEADING, area(left, top, 300.0, 24.0));
-    if ui.view.has(TAB) {
+    if ui.view.has(TAB) || matches!(ui.view, View::Popup(_)) {
         let (status, color) = match ui.update {
             Update::None => (format!("Glint {}", update::name(update::current())), GRAY),
             Update::Available(new) => (format!("Nova versão disponível: {}", update::name(new)), WHITE),
@@ -989,7 +1070,7 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
             text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 240.0, CONTENT, 18.0));
             return;
         }
-        View::About => {
+        View::About | View::Popup(_) => {
             fill(canvas, area(LEFT, 64.0, CONTENT, 100.0), 12.0, rgb(CARD));
             // The same marks as in the icon.
             for (i, half) in [6.0, 10.5, 15.0, 21.0].into_iter().enumerate() {
@@ -1004,6 +1085,19 @@ fn paint_background(canvas: &Canvas, ui: &Ui, focus: usize) {
                 fill(canvas, area(LEFT, top, CONTENT, 52.0), 12.0, rgb(CARD));
                 text(canvas, name, 14.0, WHITE, LEADING, area(LEFT + 16.0, top, 200.0, 52.0));
                 text(canvas, value, 13.0, GRAY, TRAILING, area(LEFT, top, CONTENT - 16.0, 52.0));
+            }
+            if let View::Popup(answer) = ui.view {
+                // The controls of the tab are hidden, so that nothing reaches them. Only their picture stays.
+                for id in (TAB..=CHECK).filter(|&id| ui.shows_in(&View::About, id)) {
+                    paint_button(canvas, ui, id, ODS_FLAGS(0));
+                }
+                fade(canvas, area(0.0, 0.0, WIDTH, HEIGHT));
+                fill(canvas, POPUP, 16.0, rgb(CARD));
+                outline(canvas, POPUP, 16.0, OFF);
+                let [title, note] = message(answer);
+                let line = |top, height| area(POPUP.left, POPUP.top + top, POPUP.right - POPUP.left, height);
+                text(canvas, &title, 18.0, WHITE, CENTER, line(26.0, 28.0));
+                text(canvas, &note, 13.0, GRAY, CENTER, line(60.0, 22.0));
             }
             return;
         }
@@ -1046,7 +1140,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let r = bounds(id);
     let (x, y, width, height) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
     let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
-    let on_card = matches!(id, PREVIOUS_FACE | NEXT_FACE);
+    let on_card = matches!(id, PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID);
     fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
     if ![ACCENT, SAME, INSTALL].contains(&id) && (id >= NATIVE || id - TAB == tab(&ui.view)) {
         fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
@@ -1129,9 +1223,22 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             let arrow = if id == NEXT_FACE { "›" } else { "‹" };
             text(canvas, arrow, 22.0, if several { WHITE } else { OFF }, CENTER, area(x, y - 2.0, width, height));
         }
-        APPLY => {
+        APPLY | UPDATE_NOW | CLOSE => {
+            let name = match id {
+                APPLY => "Aplicar",
+                UPDATE_NOW => "Atualizar agora",
+                _ => "OK",
+            };
             fill(canvas, r, 12.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
-            text(canvas, "Aplicar", 13.0, rgb(BACKGROUND), CENTER, r);
+            text(canvas, name, 13.0, rgb(BACKGROUND), CENTER, r);
+        }
+        NOT_NOW => {
+            fill(canvas, r, 12.0, if has(ODS_SELECTED) { OFF } else { PRESSED });
+            text(canvas, "Cancelar", 13.0, WHITE, CENTER, r);
+        }
+        CHECK => {
+            text(canvas, check_name(ui), 14.0, WHITE, CENTER, r);
+            faded = ui.checking || matches!(ui.update, Update::Installing(_));
         }
         LINK => {
             text(canvas, "Repositório", 14.0, WHITE, LEADING, area(x + 16.0, y, 200.0, height));
@@ -1141,6 +1248,14 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         INSTALL => {
             fill(canvas, r, 8.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
             text(canvas, "Instalar", 12.0, rgb(BACKGROUND), CENTER, r);
+        }
+        RESET_DISPLAY | RESET_LIQUID => {
+            let default = Config::default();
+            let changed = match id {
+                RESET_DISPLAY => config.display_ms != default.display_ms,
+                _ => config.liquid_ms != default.liquid_ms,
+            };
+            text(canvas, "↺", 20.0, if changed { WHITE } else { OFF }, CENTER, r);
         }
         CANCEL => text(canvas, "Cancelar", 13.0, GRAY, CENTER, r),
         _ => text(canvas, "Restaurar padrão", 13.0, GRAY, CENTER, r),
@@ -1238,7 +1353,7 @@ fn report(hwnd: HWND, result: Result<()>) {
 }
 
 fn command(hwnd: HWND, id: usize, code: u32) {
-    let picking = UI.with_borrow(|ui| matches!(ui.view, View::Color(..) | View::Font(_)));
+    let picking = UI.with_borrow(|ui| matches!(ui.view, View::Color(..) | View::Font(_) | View::Popup(_)));
     let id = match (id, code) {
         (HEX, EN_CHANGE) => {
             let current = UI.with_borrow_mut(|ui| match ui.view {
@@ -1273,7 +1388,7 @@ fn command(hwnd: HWND, id: usize, code: u32) {
             field @ (DISPLAY | LIQUID) => return report(hwnd, edit_time(hwnd, field, true)),
             focused => focused,
         },
-        // Esc leaves the picker, and then the panel.
+        // Esc leaves the picker or the pop-up, and then the panel.
         (2, _) if picking => CANCEL,
         (2, _) => {
             unsafe { _ = DestroyWindow(hwnd) };
@@ -1352,12 +1467,34 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
         WM_UPDATE => {
-            let update = match (update::unpack(lparam), UI.with_borrow(|ui| ui.latest())) {
-                (Some(new), _) => Update::Available(new),
-                (None, Some(new)) => Update::Failed(new),
-                (None, None) => Update::None,
+            let new = update::unpack(lparam);
+            let (latest, installing) = UI.with_borrow_mut(|ui| {
+                ui.checking &= wparam.0 == 0;
+                (ui.latest(), matches!(ui.update, Update::Installing(_)))
+            });
+            let answer = match (wparam.0, new) {
+                (0, _) => None,
+                (update::CHECKED, Some(new)) => Some(Answer::Newer(new)),
+                (update::CHECKED, None) => Some(Answer::UpToDate),
+                _ => Some(Answer::Failed),
             };
-            set_update(hwnd, update);
+            if installing && (answer.is_some() || new.is_some()) {
+                // Only a failure matters now.
+                refresh(hwnd);
+                return LRESULT(0);
+            }
+            match (new, latest) {
+                (Some(new), _) => set_update(hwnd, Update::Available(new)),
+                (None, Some(old)) if answer.is_none() => set_update(hwnd, Update::Failed(old)),
+                _ => refresh(hwnd),
+            }
+            // Whoever went to another tab meanwhile still sees a new version in the footer.
+            if let Some(answer) = answer
+                && UI.with_borrow(|ui| matches!(ui.view, View::About))
+            {
+                let focus = if new.is_some() { UPDATE_NOW } else { CLOSE };
+                open_view(hwnd, View::Popup(answer), focus);
+            }
         }
         // The accent color of Windows changed.
         WM_DWMCOLORIZATIONCOLORCHANGED => refresh(hwnd),
@@ -1425,7 +1562,7 @@ mod tests {
     fn controls_fit_and_do_not_overlap() {
         let color = View::Color(0, Hsv::from_rgb(WHITE));
         let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
-        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, View::About, color, font] {
+        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, View::About, View::Popup(Answer::Newer([1, 0, 0])), View::Popup(Answer::UpToDate), color, font] {
             let all: Vec<_> = (TAB..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
             for (i, a) in all.iter().enumerate() {
                 assert!(a.left >= LEFT && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);

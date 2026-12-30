@@ -32,7 +32,7 @@ const WM_TRAY: u32 = WM_APP + 2;
 const WM_CONFIG: u32 = WM_APP + 3;
 /// WPARAM: the new brightness of the screen, in percent.
 const WM_BRIGHTNESS: u32 = WM_APP + 4;
-/// LPARAM: a newer version, as in `update::unpack`.
+/// WPARAM: 0 or the answer to `update::check`. LPARAM: a newer version, as in `update::unpack`.
 const WM_UPDATE: u32 = WM_APP + 5;
 const HIDE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
