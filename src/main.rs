@@ -3,9 +3,11 @@
 mod brightness;
 mod canvas;
 mod config;
+mod game;
 mod layout;
 mod locks;
 mod media;
+mod mic;
 mod osd;
 mod panel;
 mod picker;
@@ -39,13 +41,19 @@ const WM_UPDATE: u32 = WM_APP + 5;
 const WM_BRIGHTNESS_READY: u32 = WM_APP + 6;
 /// `media::track` changed.
 const WM_MEDIA: u32 = WM_APP + 7;
+/// Something about the microphone changed, or another one is the default.
+const WM_MIC: u32 = WM_APP + 8;
+const WM_MIC_DEVICE: u32 = WM_APP + 9;
 const HIDE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
 const FRAME_MS: u32 = 10;
+/// The shortcut of the microphone. The volume keys have their own codes, from 0xAD.
+const MIC_SHORTCUT: i32 = 1;
 const MENU_EXIT: usize = 1;
 const MENU_PANEL: usize = 2;
 
 struct Endpoint {
+    id: String,
     volume: IAudioEndpointVolume,
     callback: IAudioEndpointVolumeCallback,
 }
@@ -58,6 +66,7 @@ impl Drop for Endpoint {
 
 thread_local! {
     static ENDPOINT: RefCell<Option<Endpoint>> = const { RefCell::new(None) };
+    static MAIN: Cell<HWND> = Cell::default();
     static OSD: RefCell<Osd> = RefCell::new(Osd::new());
     static ICON: Cell<HICON> = Cell::new(osd::icon(unsafe { GetSystemMetrics(SM_CXSMICON) }).unwrap_or_default());
     /// The last known states of the four lock keys.
@@ -68,9 +77,9 @@ thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Audio callbacks run on system threads, so they only post to the window.
+/// Audio callbacks run on system threads, so they only post to the window, with the message for a new volume.
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
-struct Notifier(isize);
+struct Notifier(isize, u32);
 
 impl Notifier {
     fn post(&self, message: u32) -> Result<()> {
@@ -80,7 +89,7 @@ impl Notifier {
 
 impl IAudioEndpointVolumeCallback_Impl for Notifier_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        self.post(WM_VOLUME)
+        self.post(self.1)
     }
 }
 
@@ -88,6 +97,8 @@ impl IMMNotificationClient_Impl for Notifier_Impl {
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
         if flow == eRender && role == eMultimedia {
             self.post(WM_DEVICE)?;
+        } else if flow == eCapture {
+            self.post(WM_MIC_DEVICE)?;
         }
         Ok(())
     }
@@ -105,14 +116,17 @@ impl IMMNotificationClient_Impl for Notifier_Impl {
     }
 }
 
-fn open_endpoint(hwnd: HWND) -> Result<Endpoint> {
+fn open_endpoint(hwnd: HWND, flow: EDataFlow, role: ERole, message: u32) -> Result<Endpoint> {
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let volume: IAudioEndpointVolume =
-            devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?.Activate(CLSCTX_ALL, None)?;
-        let callback: IAudioEndpointVolumeCallback = Notifier(hwnd.0 as isize).into();
+        let device = devices.GetDefaultAudioEndpoint(flow, role)?;
+        let name = device.GetId()?;
+        let id = name.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(name.0 as _));
+        let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+        let callback: IAudioEndpointVolumeCallback = Notifier(hwnd.0 as isize, message).into();
         volume.RegisterControlChangeNotify(&callback)?;
-        Ok(Endpoint { volume, callback })
+        Ok(Endpoint { id, volume, callback })
     }
 }
 
@@ -133,8 +147,13 @@ fn handle_key(key: VIRTUAL_KEY) {
     });
 }
 
+/// Whether to show nothing now, because the user is in a game and asked for it.
+fn quiet() -> bool {
+    OSD.with_borrow(|osd| osd.config.game_mode) && game::running()
+}
+
 fn show_volume(hwnd: HWND) -> Result<()> {
-    if OSD.with_borrow(|osd| osd.config.native_volume) {
+    if OSD.with_borrow(|osd| osd.config.native_volume) || quiet() {
         return Ok(());
     }
     let Some((percent, muted)) = with_volume(|v| unsafe {
@@ -151,17 +170,19 @@ fn show_volume(hwnd: HWND) -> Result<()> {
 /// Without `percent`, shows the last one.
 fn show_brightness(hwnd: HWND, percent: Option<u32>) -> Result<()> {
     if OSD.with_borrow(|osd| osd.config.brightness.enabled) {
-        OSD.with_borrow_mut(|osd| osd.show_brightness(percent))?;
         if percent.is_some() {
             brightness::hide_native();
         }
-        start(hwnd);
+        if !quiet() {
+            OSD.with_borrow_mut(|osd| osd.show_brightness(percent))?;
+            start(hwnd);
+        }
     }
     Ok(())
 }
 
 fn show_lock(hwnd: HWND, index: usize, replay: bool) -> Result<()> {
-    if OSD.with_borrow(|osd| osd.config.locks[index].enabled) {
+    if OSD.with_borrow(|osd| osd.config.locks[index].enabled) && !quiet() {
         OSD.with_borrow_mut(|osd| osd.show_lock(index, LOCKS.get()[index], replay))?;
         start(hwnd);
     }
@@ -173,6 +194,14 @@ fn start(hwnd: HWND) {
     unsafe { SetTimer(Some(hwnd), HIDE_TIMER, OSD.with_borrow(Osd::display_ms), None) };
     player::make_room();
     frame(hwnd);
+}
+
+/// The microphone came up, maybe where the others are.
+fn make_room() {
+    if OSD.with_borrow_mut(|osd| osd.area().is_some() && osd.place().is_ok()) {
+        frame(MAIN.get());
+    }
+    player::make_room();
 }
 
 /// A key went down or up somewhere. Comparing the states finds each change, whatever caused it.
@@ -207,6 +236,14 @@ fn listen(hwnd: HWND) {
             if !config.native_volume {
                 _ = RegisterHotKey(Some(hwnd), key.0 as i32, HOT_KEY_MODIFIERS(0), key.0 as u32);
             }
+        }
+    }
+    unsafe {
+        _ = UnregisterHotKey(Some(hwnd), MIC_SHORTCUT);
+        let (modifiers, key) = (HOT_KEY_MODIFIERS(config.mic.shortcut & 0xFF), config.mic.shortcut >> 8);
+        if config.mic.enabled && key != 0 {
+            // Another program may have it. The panel tells that when the user chooses one.
+            _ = RegisterHotKey(Some(hwnd), MIC_SHORTCUT, modifiers | MOD_NOREPEAT, key);
         }
     }
     let [caps, num, scroll] = locks::states();
@@ -294,6 +331,8 @@ fn open_panel() {
 
 extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
+        WM_HOTKEY if wparam.0 as i32 == MIC_SHORTCUT => mic::toggle(),
+        WM_MIC_DEVICE => mic::device_changed(),
         WM_HOTKEY => {
             handle_key(VIRTUAL_KEY(wparam.0 as u16));
             // At 0% or 100% nothing changes, so no callback comes: show it here.
@@ -315,7 +354,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             // Windows frees the input there.
             return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
         }
-        WM_DEVICE => ENDPOINT.set(open_endpoint(hwnd).ok()),
+        WM_DEVICE => ENDPOINT.set(open_endpoint(hwnd, eRender, eMultimedia, WM_VOLUME).ok()),
         WM_TIMER if wparam.0 == HIDE_TIMER => {
             unsafe { _ = KillTimer(Some(hwnd), HIDE_TIMER) };
             OSD.with_borrow_mut(Osd::hide);
@@ -326,6 +365,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             OSD.with_borrow_mut(Osd::reload_config);
             listen(hwnd);
             player::configure(OSD.with_borrow(|osd| osd.config));
+            mic::configure();
             let in_use = || OSD.with_borrow(|osd| osd.config.locks.iter().position(|lock| lock.enabled));
             _ = match wparam.0 {
                 panel::VOLUME_TAB => show_volume(hwnd),
@@ -333,13 +373,18 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
                     player::preview();
                     Ok(())
                 }
+                panel::MIC_TAB => {
+                    mic::refresh(true);
+                    Ok(())
+                }
                 panel::BRIGHTNESS_TAB => show_brightness(hwnd, None),
-                tab @ panel::FIRST_LOCK_TAB..panel::TIME_TAB => show_lock(hwnd, tab - panel::FIRST_LOCK_TAB, true),
                 // The times: a lock key in use shows both of them.
-                _ => match in_use() {
+                panel::TIME_TAB => match in_use() {
                     Some(lock) => show_lock(hwnd, lock, true),
                     None => show_volume(hwnd),
                 },
+                panel::GAME_TAB => Ok(()),
+                tab => show_lock(hwnd, tab - panel::FIRST_LOCK_TAB, true),
             };
         }
         WM_TRAY if [WM_LBUTTONUP, NIN_BALLOONUSERCLICK].contains(&(lparam.0 as u32)) => open_panel(),
@@ -389,13 +434,15 @@ fn main() -> Result<()> {
                 | WS_EX_TOOLWINDOW,
             class, w!("Glint"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
         )?;
-        ENDPOINT.set(open_endpoint(hwnd).ok());
+        MAIN.set(hwnd);
+        ENDPOINT.set(open_endpoint(hwnd, eRender, eMultimedia, WM_VOLUME).ok());
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let watcher: IMMNotificationClient = Notifier(hwnd.0 as isize).into();
+        let watcher: IMMNotificationClient = Notifier(hwnd.0 as isize, WM_VOLUME).into();
         devices.RegisterEndpointNotificationCallback(&watcher)?;
 
         listen(hwnd);
         player::create(instance, OSD.with_borrow(|osd| osd.config))?;
+        mic::create(instance)?;
         tray(hwnd, NIM_ADD);
         update::look(hwnd, true);
         // The installer asks for it after an update.
@@ -410,6 +457,7 @@ fn main() -> Result<()> {
         // Direct2D crashes if it is released as late as the thread locals are.
         OSD.with_borrow_mut(Osd::release);
         player::release();
+        mic::release();
         ENDPOINT.set(None);
         devices.UnregisterEndpointNotificationCallback(&watcher)
     }

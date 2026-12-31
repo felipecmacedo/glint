@@ -12,10 +12,26 @@ pub struct Layout {
     pub width: f32,
     pub height: f32,
     radius: f32,
-    /// At the right edge of the screen instead of the bottom.
+    /// Usually at the right edge of the screen instead of the bottom.
     pub at_side: bool,
     paint: fn(&Scene),
 }
+
+impl Layout {
+    /// The index in `POSITIONS` where it goes until the user chooses another.
+    pub const fn home(&self) -> usize {
+        if self.at_side { 5 } else { BOTTOM }
+    }
+}
+
+/// Three rows of three, as on the screen.
+pub const POSITIONS: [&str; 9] = [
+    "Superior Esquerdo", "Superior Centro", "Superior Direito",
+    "Centro Esquerdo", "Centro", "Centro Direito",
+    "Inferior Esquerdo", "Inferior Centro", "Inferior Direito",
+];
+/// "Inferior Centro".
+pub const BOTTOM: usize = 7;
 
 pub const LAYOUTS: [Layout; 6] = [
     Layout { name: "Traços", width: 292.0, height: 60.0, radius: ROUND, at_side: false, paint: ticks },
@@ -163,6 +179,44 @@ pub fn paint_key(canvas: &Canvas, index: usize, lock: &Lock, light: f32, x: f32,
             }
         }
     }
+}
+
+pub const MIC_SIZE: (f32, f32) = (256.0, 60.0);
+
+/// Draws the state of the microphone. The colors are as in `paint`.
+pub fn paint_mic(canvas: &Canvas, muted: bool, colors: [COLORREF; 4], shadow: bool) {
+    let [_, end, background, text] = colors.map(|c: COLORREF| rgb(c));
+    let (width, height) = MIC_SIZE;
+    card(canvas, width, height, 22.0, background, text, shadow);
+    let color = if muted { end } else { text };
+    let (x, y) = (32.0, 30.0);
+    canvas.color(color, 1.0);
+    canvas.fill(x - 4.5, y - 13.0, 9.0, 16.0, ROUND);
+    let around: [Vector2; 13] = std::array::from_fn(|i| {
+        let (sin, cos) = (PI * i as f32 / 12.0).sin_cos();
+        Vector2 { x: x + 8.5 * cos, y: y - 1.0 + 8.5 * sin }
+    });
+    for pair in around.windows(2) {
+        canvas.line(pair[0], pair[1], 2.0);
+    }
+    canvas.fill(x - 1.0, y + 7.0, 2.0, 5.0, 0.0);
+    canvas.fill(x - 5.0, y + 11.0, 10.0, 2.0, 1.0);
+    if muted {
+        let line = |shift: f32| {
+            let at = |v: f32| Vector2 { x: x + v + shift, y: y + v - shift };
+            canvas.line(at(-12.0), at(12.0), 2.2);
+        };
+        // The gap beside it keeps the line apart from the icon.
+        canvas.color(background, 1.0);
+        line(1.6);
+        canvas.color(color, 1.0);
+        line(0.0);
+    }
+    let line = area(60.0, 0.0, width - 82.0, height);
+    canvas.color(text, 1.0);
+    _ = canvas.text("Microfone", &canvas.font, 18.0, DWRITE_TEXT_ALIGNMENT_LEADING, line);
+    canvas.color(if muted { end } else { mix_rgb(background, text, 0.55) }, 1.0);
+    _ = canvas.text(if muted { "mudo" } else { "ativo" }, &canvas.font, 14.0, DWRITE_TEXT_ALIGNMENT_TRAILING, line);
 }
 
 fn rectangle(left: f32, top: f32, right: f32, bottom: f32) -> Vec<Vector2> {

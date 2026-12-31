@@ -8,7 +8,10 @@ Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele sub
 
 - **Seis layouts de volume:** Traços, Linha, Blocos, Anel, Número e Vertical.
 - **Seis layouts de brilho para notebooks:** Raios, Linha, Blocos, Cápsula, Sol e Vertical.
-- **Seis layouts de multimídia:** Compacto, Cartão, Capa, Vertical, Cápsula e Faixa, em nove posições da tela. Mostram a capa, o título e o artista, com botões de anterior, pausar e próximo.
+- **Seis layouts de multimídia:** Compacto, Cartão, Capa, Vertical, Cápsula e Faixa. Mostram a capa, o título e o artista, com botões de anterior, pausar e próximo.
+- **Nove posições na tela** para o volume, o brilho, a multimídia e o microfone, cada um com a sua.
+- **Microfone:** mostra quando ele fica mudo ou volta, com um atalho para silenciar e ativar. O aviso de mudo pode ficar fixo na tela.
+- **Modo Jogo:** não mostra nada enquanto um jogo estiver em primeiro plano.
 - **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
 - **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
 - **Seis efeitos nas teclas:** Líquido, Onda, Giro, Pixels, Salto e Faíscas. Cada tecla pode ter o seu, ou todas usam o mesmo.
@@ -43,6 +46,16 @@ As mudanças são salvas na hora, e o indicador aparece na tela para você ver o
 O cartão funciona com programas que informam ao Windows o que estão tocando, como o Spotify, players de música e o YouTube no navegador. Ele aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume, mesmo com a mídia pausada. Fica na tela pelo tempo escolhido em **Tempo** (4 segundos, no padrão) e enquanto o mouse estiver sobre ele.
 
 Os botões de anterior e próximo ficam apagados quando o programa não os oferece, como em um vídeo do YouTube fora de uma playlist. Para não mostrar o cartão, desative **Mostrar a multimídia** no painel.
+
+### Sobre o microfone
+
+O atalho padrão é **Ctrl + Alt + M** e funciona em qualquer programa. Para trocar, clique nele em **Microfone** e pressione as teclas novas. Com **Manter na tela enquanto estiver mudo**, o aviso só some quando o microfone volta.
+
+O Glint acompanha o mudo do Windows. O botão de mudo de alguns programas, como o Discord, só vale dentro deles e não aparece no Glint.
+
+### Sobre o Modo Jogo
+
+O Glint reconhece os jogos que o Windows identifica, os que estão nas pastas mais comuns, como as da Steam, e os que usam tela cheia exclusiva. Um jogo em janela, fora dessas pastas, pode não ser reconhecido. As teclas de volume e o atalho do microfone continuam funcionando durante o jogo.
 
 ### Sobre o brilho
 

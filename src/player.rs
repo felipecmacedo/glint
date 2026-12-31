@@ -7,7 +7,8 @@ use crate::{
     config::Config,
     layout::card,
     media::{self, Event, Track},
-    osd::{self, MARGIN, Osd, PAD, SLIDE},
+    mic,
+    osd::{self, MARGIN, Osd, PAD},
 };
 use std::{cell::RefCell, sync::mpsc::Sender, time::Instant};
 use windows::{
@@ -27,12 +28,6 @@ const ROUND: f32 = f32::MAX;
 const LEADING: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 
-/// Three rows of three, as on the screen.
-pub const POSITIONS: [&str; 9] = [
-    "Superior Esquerdo", "Superior Centro", "Superior Direito",
-    "Centro Esquerdo", "Centro", "Centro Direito",
-    "Inferior Esquerdo", "Inferior Centro", "Inferior Direito",
-];
 
 pub struct Design {
     pub name: &'static str,
@@ -280,7 +275,7 @@ pub fn preview() {
 /// The user did something with the volume. That also brings the buttons up, even for a paused track.
 pub fn volume_changed() {
     with(|player| {
-        if player.config.media.enabled && (player.visible || media::track().is_some()) {
+        if player.config.media.enabled && (player.visible || media::track().is_some()) && !crate::quiet() {
             _ = player.show();
         }
     });
@@ -310,7 +305,8 @@ impl Player {
         let another = (&track.title, &track.artist) != (&self.shown.title, &self.shown.artist);
         self.shown = track;
         self.dirty = true;
-        if started && self.config.media.enabled && (was_playing != self.playing || another && self.playing) {
+        let news = started && self.config.media.enabled && (was_playing != self.playing || another && self.playing);
+        if news && !crate::quiet() {
             _ = self.show();
         } else if self.visible {
             self.frame();
@@ -349,10 +345,9 @@ impl Player {
         let px = |v: f32| (v * dpi as f32 / 96.0) as i32;
         let Design { width, height, .. } = self.design();
         let size = SIZE { cx: px(*width), cy: px(*height) };
-        let mut place = position(work, self.config.media.position, size, px(MARGIN));
-        if let Some((other, at_side)) = OSD.with_borrow(Osd::area) {
-            place = beside(place, size, other, at_side, px(12.0));
-        }
+        let index = self.config.media.position;
+        let others: Vec<_> = [OSD.with_borrow(Osd::area), mic::area()].into_iter().flatten().collect();
+        let place = osd::avoid(osd::position(work, index, size, px(MARGIN)), size, index, &others, px(12.0));
         self.position = POINT { x: place.x - px(PAD), y: place.y - px(PAD) };
         Ok(())
     }
@@ -391,12 +386,7 @@ impl Player {
             })?;
             self.dirty = false;
         }
-        // It comes in from the edge that it is closest to.
-        let slide = ((1.0 - self.alpha) * SLIDE * self.dpi as f32 / 96.0) as i32;
-        let (column, row) = (self.config.media.position as i32 % 3 - 1, self.config.media.position as i32 / 3 - 1);
-        let mut position = self.position;
-        position.y += slide * row;
-        position.x += if row == 0 { slide * column } else { 0 };
+        let position = osd::slide(self.position, self.config.media.position, self.alpha, self.dpi);
         osd::present(self.hwnd, canvas, position, self.alpha)
     }
 
@@ -443,26 +433,6 @@ impl Player {
     }
 }
 
-/// The top left corner of a card of this size at one of `POSITIONS`.
-fn position(work: RECT, index: usize, size: SIZE, margin: i32) -> POINT {
-    let along = |cell: usize, start: i32, end: i32, length: i32| match cell {
-        0 => start + margin,
-        1 => (start + end - length) / 2,
-        _ => end - length - margin,
-    };
-    POINT { x: along(index % 3, work.left, work.right, size.cx), y: along(index / 3, work.top, work.bottom, size.cy) }
-}
-
-/// Moves a card away from the other display if it would cover it: to its left if that one
-/// is at the side of the screen, or else above it.
-fn beside(at: POINT, size: SIZE, other: RECT, at_side: bool, gap: i32) -> POINT {
-    let apart = at.x + size.cx <= other.left || other.right <= at.x || at.y + size.cy <= other.top || other.bottom <= at.y;
-    match (apart, at_side) {
-        (true, _) => at,
-        (_, true) => POINT { x: other.left - gap - size.cx, ..at },
-        _ => POINT { y: other.top - gap - size.cy, ..at },
-    }
-}
 
 extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
@@ -505,24 +475,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_position_is_on_the_right_part_of_the_screen() {
-        let work = RECT { left: 100, top: 50, right: 1100, bottom: 650 };
-        let at = |index| {
-            let p = position(work, index, SIZE { cx: 200, cy: 100 }, 10);
-            (p.x, p.y)
-        };
-        assert_eq!([0, 1, 2].map(at), [(110, 60), (500, 60), (890, 60)]);
-        assert_eq!([3, 4, 5].map(at), [(110, 300), (500, 300), (890, 300)]);
-        assert_eq!([6, 7, 8].map(at), [(110, 540), (500, 540), (890, 540)]);
-    }
-
-    #[test]
-    fn moves_only_when_it_would_cover_the_other_display() {
-        let (at, size) = (POINT { x: 500, y: 500 }, SIZE { cx: 200, cy: 100 });
-        let other = RECT { left: 550, top: 560, right: 650, bottom: 600 };
-        assert_eq!(beside(at, size, other, false, 10), POINT { x: 500, y: 450 });
-        assert_eq!(beside(at, size, other, true, 10), POINT { x: 340, y: 500 });
-        assert_eq!(beside(at, size, RECT { top: 600, bottom: 640, ..other }, false, 10), at);
-    }
 }

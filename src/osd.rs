@@ -3,7 +3,8 @@
 use crate::{
     canvas::*,
     config::{Config, DISPLAY_MS},
-    layout::{self, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, LockStyle, State},
+    layout::{self, BOTTOM, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, LockStyle, MIC_SIZE, State},
+    mic,
 };
 use std::time::Instant;
 use windows::{
@@ -27,6 +28,8 @@ enum Shown {
     Brightness,
     /// The index of a lock key, and whether it is on.
     Lock(usize, bool),
+    /// Whether it is muted. Only for the window of the microphone.
+    Mic(bool),
 }
 
 pub struct Osd {
@@ -101,6 +104,10 @@ impl Osd {
         self.show(Shown::Lock(index, on))
     }
 
+    pub fn show_mic(&mut self, muted: bool) -> Result<()> {
+        self.show(Shown::Mic(muted))
+    }
+
     /// How long a lock key takes to go from off to on. Without an icon, only the text changes color.
     fn light_ms(&self) -> u32 {
         match self.shown {
@@ -114,39 +121,54 @@ impl Osd {
         self.config.display_ms.max(self.light_ms())
     }
 
-    /// Width, height, and whether it goes to the side of the screen.
-    fn shape(&self) -> (f32, f32, bool) {
+    fn shape(&self) -> (f32, f32) {
         let layout: &Layout = match self.shown {
             Shown::Lock(index, _) => {
                 let LockStyle { width, height, .. } = LOCK_STYLES[self.config.locks[index].style];
-                return (width, height, false);
+                return (width, height);
             }
+            Shown::Mic(_) => return MIC_SIZE,
             Shown::Volume => &LAYOUTS[self.config.layout],
             Shown::Brightness => &BRIGHTNESS_LAYOUTS[self.config.brightness.layout],
         };
-        (layout.width, layout.height, layout.at_side)
+        (layout.width, layout.height)
     }
 
-    /// Sets what to show and where: the monitor that has the cursor.
+    /// Index in `POSITIONS`.
+    fn cell(&self) -> usize {
+        match self.shown {
+            Shown::Volume => self.config.position,
+            Shown::Brightness => self.config.brightness.position,
+            Shown::Lock(..) => BOTTOM,
+            Shown::Mic(_) => self.config.mic.position,
+        }
+    }
+
+    /// Finds its place on the monitor that has the cursor.
+    pub fn place(&mut self) -> Result<()> {
+        let (area, dpi) = monitor()?;
+        if self.dpi != dpi {
+            self.dpi = dpi;
+            self.canvas = None;
+        }
+        let px = |v: f32| (v * dpi as f32 / 96.0) as i32;
+        let (width, height) = self.shape();
+        // The microphone stays where it is, and the others go around it.
+        let other = if let Shown::Mic(_) = self.shown { None } else { mic::area() };
+        let size = SIZE { cx: px(width), cy: px(height) };
+        let place = position(area, self.cell(), size, px(MARGIN));
+        let place = avoid(place, size, self.cell(), other.as_slice(), px(12.0));
+        self.position = POINT { x: place.x - px(PAD), y: place.y - px(PAD) };
+        Ok(())
+    }
+
     fn show(&mut self, shown: Shown) -> Result<()> {
         if self.shown != shown {
             // The size may be another one.
             self.canvas = None;
         }
         self.shown = shown;
-        let (area, dpi) = monitor()?;
-        if self.dpi != dpi {
-            self.dpi = dpi;
-            self.canvas = None;
-        }
-        let (width, height, at_side) = self.shape();
-        let px = |v: f32| (v * dpi as f32 / 96.0) as i32;
-        let (width, height) = (px(width + 2.0 * PAD), px(height + 2.0 * PAD));
-        self.position = if at_side {
-            POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
-        } else {
-            POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
-        };
+        self.place()?;
         if !self.moving {
             // Do not count the time spent still as animation time.
             self.last_frame = Instant::now();
@@ -155,12 +177,12 @@ impl Osd {
         Ok(())
     }
 
-    /// Where it is on screen, without its shadow, and whether that is at the side.
-    pub fn area(&self) -> Option<(RECT, bool)> {
-        let (width, height, at_side) = self.shape();
+    /// Where it is on screen, without its shadow.
+    pub fn area(&self) -> Option<RECT> {
+        let (width, height) = self.shape();
         let px = |v: f32| (v * self.dpi as f32 / 96.0) as i32;
         let (left, top) = (self.position.x + px(PAD), self.position.y + px(PAD));
-        self.visible.then(|| (RECT { left, top, right: left + px(width), bottom: top + px(height) }, at_side))
+        self.visible.then(|| RECT { left, top, right: left + px(width), bottom: top + px(height) })
     }
 
     pub fn hide(&mut self) {
@@ -190,7 +212,7 @@ impl Osd {
     }
 
     fn draw(&mut self, hwnd: HWND) -> Result<()> {
-        let (width, height, at_side) = self.shape();
+        let (width, height) = self.shape();
         if self.canvas.is_none() {
             let (width, height) = (width + 2.0 * PAD, height + 2.0 * PAD);
             self.canvas = Some(Canvas::new(width, height, self.dpi, &self.config.font)?);
@@ -204,6 +226,7 @@ impl Osd {
                 Shown::Lock(index, on) => {
                     layout::paint_lock(canvas, index, &config.shown_lock(index), on, self.light, true);
                 }
+                Shown::Mic(muted) => layout::paint_mic(canvas, muted, config.shown_colors(), true),
                 Shown::Volume => {
                     let state = State { level: self.level, mute: self.mute, muted: self.muted };
                     layout::paint(canvas, &LAYOUTS[config.layout], config.shown_colors(), state, true);
@@ -215,12 +238,42 @@ impl Osd {
                 }
             }
         })?;
-        // It comes in from the edge that it sits on.
-        let slide = ((1.0 - self.alpha) * SLIDE * self.dpi as f32 / 96.0) as i32;
-        let mut position = self.position;
-        *(if at_side { &mut position.x } else { &mut position.y }) += slide;
-        present(hwnd, canvas, position, self.alpha)
+        present(hwnd, canvas, slide(self.position, self.cell(), self.alpha, self.dpi), self.alpha)
     }
+}
+
+/// The top left corner of a card of this size at one of `POSITIONS`.
+pub fn position(work: RECT, index: usize, size: SIZE, margin: i32) -> POINT {
+    let along = |cell: usize, start: i32, end: i32, length: i32| match cell {
+        0 => start + margin,
+        1 => (start + end - length) / 2,
+        _ => end - length - margin,
+    };
+    POINT { x: along(index % 3, work.left, work.right, size.cx), y: along(index / 3, work.top, work.bottom, size.cy) }
+}
+
+/// Moves a card that would cover others: above them at the bottom of the screen, or else below them.
+pub fn avoid(mut at: POINT, size: SIZE, index: usize, others: &[RECT], gap: i32) -> POINT {
+    // Leaving one may lead to another.
+    for other in others.iter().cycle().take(others.len() * others.len()) {
+        let apart = at.x + size.cx <= other.left
+            || other.right <= at.x
+            || at.y + size.cy <= other.top
+            || other.bottom <= at.y;
+        if !apart {
+            at.y = if index / 3 == 2 { other.top - gap - size.cy } else { other.bottom + gap };
+        }
+    }
+    at
+}
+
+/// It comes in from the edge that it is closest to.
+pub fn slide(mut position: POINT, index: usize, alpha: f32, dpi: u32) -> POINT {
+    let slide = ((1.0 - alpha) * SLIDE * dpi as f32 / 96.0) as i32;
+    let (column, row) = (index as i32 % 3 - 1, index as i32 / 3 - 1);
+    position.y += slide * row;
+    position.x += if row == 0 { slide * column } else { 0 };
+    position
 }
 
 /// Puts what is on the canvas on screen.
@@ -306,7 +359,33 @@ pub fn icon(size: i32) -> Result<HICON> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BRIGHTNESS_LAYOUTS, Osd, Shown, approach, ease, icon};
+    use super::*;
+
+    #[test]
+    fn every_position_is_on_the_right_part_of_the_screen() {
+        let work = RECT { left: 100, top: 50, right: 1100, bottom: 650 };
+        let at = |index| {
+            let p = position(work, index, SIZE { cx: 200, cy: 100 }, 10);
+            (p.x, p.y)
+        };
+        assert_eq!([0, 1, 2].map(at), [(110, 60), (500, 60), (890, 60)]);
+        assert_eq!([3, 4, 5].map(at), [(110, 300), (500, 300), (890, 300)]);
+        assert_eq!([6, 7, 8].map(at), [(110, 540), (500, 540), (890, 540)]);
+    }
+
+    #[test]
+    fn moves_only_when_it_would_cover_another_display() {
+        let (at, size) = (POINT { x: 500, y: 500 }, SIZE { cx: 200, cy: 100 });
+        let first = RECT { left: 550, top: 560, right: 650, bottom: 600 };
+        let second = RECT { left: 550, top: 380, right: 650, bottom: 460 };
+        assert_eq!(avoid(at, size, BOTTOM, &[first], 10), POINT { x: 500, y: 450 });
+        assert_eq!(avoid(at, size, 1, &[first], 10), POINT { x: 500, y: 610 });
+        // The first is free at last, whatever the order.
+        for others in [[first, second], [second, first]] {
+            assert_eq!(avoid(at, size, BOTTOM, &others, 10).y, 270, "{others:?}");
+        }
+        assert_eq!(avoid(at, size, BOTTOM, &[RECT { top: 600, bottom: 640, ..first }], 10), at);
+    }
 
     #[test]
     fn brightness_uses_the_selected_layout() {
@@ -314,7 +393,7 @@ mod tests {
         osd.shown = Shown::Brightness;
         for (index, layout) in BRIGHTNESS_LAYOUTS.iter().enumerate() {
             osd.config.brightness.layout = index;
-            assert_eq!(osd.shape(), (layout.width, layout.height, layout.at_side), "{}", layout.name);
+            assert_eq!(osd.shape(), (layout.width, layout.height), "{}", layout.name);
         }
     }
 
