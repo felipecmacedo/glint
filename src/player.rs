@@ -4,7 +4,7 @@
 use crate::{
     OSD, WM_MEDIA,
     canvas::*,
-    config::Config,
+    config::{Config, Media},
     layout::card,
     media::{self, Event, Track},
     mic,
@@ -305,7 +305,8 @@ impl Player {
         let another = (&track.title, &track.artist) != (&self.shown.title, &self.shown.artist);
         self.shown = track;
         self.dirty = true;
-        let news = started && self.config.media.enabled && (was_playing != self.playing || another && self.playing);
+        let Media { enabled, auto, .. } = self.config.media;
+        let news = started && enabled && auto && (was_playing != self.playing || another && self.playing);
         if news && !crate::quiet() {
             _ = self.show();
         } else if self.visible {

@@ -123,7 +123,8 @@ const CLOSE: usize = UPDATE_NOW + 1;
 const KEEP: usize = CLOSE + 1;
 const SHORTCUT: usize = KEEP + 1;
 const POSITION: usize = SHORTCUT + 1;
-const PAD: usize = POSITION + 1;
+const AUTO: usize = POSITION + 1;
+const PAD: usize = AUTO + 1;
 const HUE: usize = PAD + 1;
 const HEX: usize = HUE + 1;
 const PRESET: usize = HEX + 1;
@@ -272,6 +273,7 @@ fn bounds(id: usize) -> D2D_RECT_F {
         KEEP => area(LEFT, 128.0, CONTENT, 52.0),
         SHORTCUT => area(LEFT, 192.0, CONTENT, 52.0),
         POSITION => area(LEFT, 484.0, CONTENT, OPTION),
+        AUTO => area(LEFT, 540.0, CONTENT, 52.0),
 
         LOCK_STYLE..SAME_EFFECT => third(id - LOCK_STYLE, 128.0, 100.0),
         SAME_EFFECT => area(LEFT + CONTENT - 270.0, 232.0, 270.0, 32.0),
@@ -333,7 +335,7 @@ impl View {
         match self {
             View::Main => id == MENU || (NATIVE..=RESET).contains(&id) || id == POSITION,
             View::Mic => {
-                id == MENU || id == ENABLED || (SAME_KEYS..DETECT).contains(&id) || (KEEP..PAD).contains(&id)
+                id == MENU || id == ENABLED || (SAME_KEYS..DETECT).contains(&id) || (KEEP..=POSITION).contains(&id)
             }
             View::Game => id == MENU || id == ENABLED,
             View::Media | View::Brightness => {
@@ -342,6 +344,7 @@ impl View {
                     || (SAME..FONT).contains(&id)
                     || id == ENABLED
                     || id == POSITION
+                    || id == AUTO && matches!(self, View::Media)
             }
             View::Lock(lock) => {
                 id == MENU || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
@@ -374,6 +377,7 @@ fn caption(id: usize, ui: &Ui) -> String {
         }
         (ENABLED, View::Mic) => on_off("Mostrar e controlar o microfone", config.mic.enabled),
         (ENABLED, View::Game) => on_off("Modo Jogo", config.game_mode),
+        (AUTO, _) => on_off("Mostrar ao tocar, pausar ou trocar de mídia", config.media.auto),
         (KEEP, _) => on_off("Manter na tela enquanto estiver mudo", config.mic.keep),
         (SHORTCUT, _) => format!("Atalho para silenciar ou ativar, {}", shortcut_state(ui)),
         (POSITION, view) => format!("Posição na tela: {}. Alterar", POSITIONS[chosen(config, tab(view), id)]),
@@ -1058,6 +1062,7 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         ENABLED if current == MIC_TAB => config.mic.enabled = !config.mic.enabled,
         ENABLED if current == GAME_TAB => config.game_mode = !config.game_mode,
         KEEP => config.mic.keep = !config.mic.keep,
+        AUTO => config.media.auto = !config.media.auto,
         SHORTCUT => {
             UI.with_borrow_mut(|ui| (ui.capturing, ui.taken) = (!ui.capturing, false));
             refresh(hwnd);
@@ -1538,7 +1543,12 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             heading("Posição na tela", LEFT, 458.0);
             let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
             heading("Cores", LEFT, 322.0);
-            note("Aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume.", 414.0);
+            let when = if ui.config.media.auto {
+                "Aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume."
+            } else {
+                "Aparece só quando você mexe no volume."
+            };
+            note(when, 414.0);
             note("Fica na tela pelo tempo escolhido em Tempo e enquanto o mouse estiver sobre ela.", 432.0);
             return;
         }
@@ -1690,9 +1700,9 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let unused = if config.same_colors { LAYOUT..ACCENT } else { LAYOUT..FONT };
     let own = (LAYOUT..FONT).contains(&id) && id != SAME || id == POSITION;
     let mut faded = match ui.view {
-        View::Media => !config.media.enabled && own,
+        View::Media => !config.media.enabled && (own || id == AUTO),
         View::Brightness => !config.brightness.enabled && own,
-        View::Mic => !config.mic.enabled && ((LOCK_COLOR..DETECT).contains(&id) || (KEEP..PAD).contains(&id)),
+        View::Mic => !config.mic.enabled && ((LOCK_COLOR..DETECT).contains(&id) || (KEEP..=POSITION).contains(&id)),
         View::Lock(_) => !lock.enabled && (LOCK_COLOR..DETECT).contains(&id),
         _ => config.native_volume && (unused.contains(&id) && id != SAME || id == POSITION),
     };
@@ -1729,6 +1739,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         }
         ENABLED if tab(&ui.view) == MIC_TAB => switch("Mostrar e controlar o microfone", config.mic.enabled),
         ENABLED if tab(&ui.view) == GAME_TAB => switch("Modo Jogo", config.game_mode),
+        AUTO => switch("Mostrar ao tocar, pausar ou trocar de mídia", config.media.auto),
         KEEP => switch("Manter na tela enquanto estiver mudo", config.mic.keep),
         SHORTCUT => {
             text(canvas, "Atalho para silenciar ou ativar", 14.0, WHITE, LEADING, area(x + 16.0, y, 260.0, height));

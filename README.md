@@ -45,7 +45,7 @@ As mudanças são salvas na hora, e o indicador aparece na tela para você ver o
 
 O cartão funciona com programas que informam ao Windows o que estão tocando, como o Spotify, players de música e o YouTube no navegador. Ele aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume, mesmo com a mídia pausada. Fica na tela pelo tempo escolhido em **Tempo** (4 segundos, no padrão) e enquanto o mouse estiver sobre ele.
 
-Os botões de anterior e próximo ficam apagados quando o programa não os oferece, como em um vídeo do YouTube fora de uma playlist. Para não mostrar o cartão, desative **Mostrar a multimídia** no painel.
+Os botões de anterior e próximo ficam apagados quando o programa não os oferece, como em um vídeo do YouTube fora de uma playlist. Para que o cartão apareça só quando você mexe no volume, desative **Mostrar ao tocar, pausar ou trocar de mídia** em **Multimídia**. Para nunca mostrá-lo, desative **Mostrar a multimídia**.
 
 ### Sobre o microfone
 

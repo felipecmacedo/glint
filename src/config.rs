@@ -42,6 +42,8 @@ pub struct Brightness {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Media {
     pub enabled: bool,
+    /// Whether it also comes up when the media starts, pauses or changes, not only with the volume.
+    pub auto: bool,
     /// Index in `DESIGNS`.
     pub layout: usize,
     /// Index in `POSITIONS`.
@@ -116,7 +118,7 @@ impl Default for Config {
         let locks = [lock, lock, lock, Lock { enabled: false, ..lock }];
         Config {
             display_ms: 1500, liquid_ms: 800, media_ms: 4000, native_volume: false, same_effect: false,
-            media: Media { enabled: true, layout: 0, position: 2, colors },
+            media: Media { enabled: true, auto: true, layout: 0, position: 2, colors },
             // Ctrl + Alt + M.
             mic: Mic { enabled: true, keep: false, position: 1, shortcut: 0x4D03, colors: lock.colors }, game_mode: false,
             position: LAYOUTS[0].home(),
@@ -228,6 +230,7 @@ impl Config {
                 enabled: enabled == 1, layout: layout as usize, position: position as usize, ..config.media
             };
         }
+        config.media.auto = read::<u32>(key, w!("MediaAuto"), RRF_RT_REG_DWORD) != Some(0);
         if let Some([enabled, layout, colors @ ..]) = read::<[u32; 6]>(key, w!("Brightness"), RRF_RT_REG_BINARY)
             && (layout as usize) < BRIGHTNESS_LAYOUTS.len()
         {
@@ -293,7 +296,8 @@ impl Config {
         write(key, w!("MediaMs"), REG_DWORD, &self.media_ms)?;
         write(key, w!("SameEffect"), REG_DWORD, &(self.same_effect as u32))?;
         write(key, w!("LockEffects"), REG_BINARY, &self.locks.map(|lock| lock.effect as u32))?;
-        let Media { enabled, layout, position, colors } = self.media;
+        let Media { enabled, auto, layout, position, colors } = self.media;
+        write(key, w!("MediaAuto"), REG_DWORD, &(auto as u32))?;
         write(key, w!("MediaColors"), REG_BINARY, &colors)?;
         write(key, w!("Media"), REG_BINARY, &[enabled as u32, layout as u32, position as u32])?;
         write(key, w!("GameMode"), REG_DWORD, &(self.game_mode as u32))?;
@@ -432,7 +436,7 @@ mod tests {
         config.brightness = Brightness { enabled: false, layout: 5, position: 0, colors: [8, 9, 10, 11].map(COLORREF) };
         config.mic = Mic { enabled: false, keep: true, position: 6, shortcut: 0x7802, colors: [12, 13, 14].map(COLORREF) };
         (config.position, config.game_mode) = (3, true);
-        config.media = Media { enabled: false, layout: 5, position: 8, colors: [15, 16, 17, 18].map(COLORREF) };
+        config.media = Media { enabled: false, auto: false, layout: 5, position: 8, colors: [15, 16, 17, 18].map(COLORREF) };
         assert_eq!((*config.color(4 + 4 + 3 + 2), *config.color(4 + 1)), (COLORREF(7), COLORREF(9)));
         assert_eq!((*config.color(22), *config.color(23)), (COLORREF(14), COLORREF(15)));
         config.colors[1] = COLORREF(0x123456);
@@ -450,7 +454,8 @@ mod tests {
         // As in a version that had no positions, with a vertical layout.
         write(key, w!("Brightness"), REG_BINARY, &[1u32, 5, 0, 0, 0, 0]).unwrap();
         delete(key, w!("BrightnessPosition")).unwrap();
-        // As in a version where the media and the microphone had no colors.
+        // As in a version where the media and the microphone had no colors, and the media always came up.
+        delete(key, w!("MediaAuto")).unwrap();
         delete(key, w!("MediaColors")).unwrap();
         delete(key, w!("MicColors")).unwrap();
         let old = Config::load_from(key);
