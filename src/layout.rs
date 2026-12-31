@@ -183,9 +183,9 @@ pub fn paint_key(canvas: &Canvas, index: usize, lock: &Lock, light: f32, x: f32,
 
 pub const MIC_SIZE: (f32, f32) = (256.0, 60.0);
 
-/// Draws the state of the microphone. The colors are as in `paint`.
-pub fn paint_mic(canvas: &Canvas, muted: bool, colors: [COLORREF; 4], shadow: bool) {
-    let [_, end, background, text] = colors.map(|c: COLORREF| rgb(c));
+/// Draws the state of the microphone. The colors are as in `Mic::colors`.
+pub fn paint_mic(canvas: &Canvas, muted: bool, colors: [COLORREF; 3], shadow: bool) {
+    let [end, background, text] = colors.map(|c: COLORREF| rgb(c));
     let (width, height) = MIC_SIZE;
     card(canvas, width, height, 22.0, background, text, shadow);
     let color = if muted { end } else { text };

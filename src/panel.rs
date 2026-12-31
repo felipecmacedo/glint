@@ -41,6 +41,8 @@ const PAD_WIDTH: f32 = 372.0;
 const SIDE: f32 = LEFT + PAD_WIDTH + 16.0;
 const THUMB: f32 = 18.0;
 const ROW: f32 = 36.0;
+/// The height of a select, and of each option in its list.
+const OPTION: f32 = 44.0;
 const LIST_PADDING: f32 = 8.0;
 const MENU_WIDTH: f32 = 232.0;
 const MENU_MS: f32 = 180.0;
@@ -65,8 +67,10 @@ const AUTHOR: &str = "Felipe Cimardi Macedo";
 
 const COLOR_NAMES: [&str; 4] = ["Início do nível", "Fim do nível", "Fundo", "Texto"];
 const LOCK_COLOR_NAMES: [&str; 3] = ["Ativo", "Fundo", "Texto"];
-/// As in `Config::color`.
+// As in `Config::color`.
 const FIRST_LOCK_COLOR: usize = 2 * COLOR_NAMES.len();
+const MIC_COLOR: usize = FIRST_LOCK_COLOR + locks::NAMES.len() * LOCK_COLOR_NAMES.len();
+const MEDIA_COLOR: usize = MIC_COLOR + LOCK_COLOR_NAMES.len();
 const PRESETS: [u32; 12] = [
     0xC7E8FF, 0x47B3FF, 0x3D6BFF, 0x5A38F2, 0xC76BE8, 0xFF7B9B, 0xFF8D4D, 0xE0C638, 0xA0D93D, 0x5AE0B5,
     0xFFFFFF, 0x120F0E,
@@ -97,8 +101,9 @@ const ENABLED: usize = RESET + 1;
 const LOCK_STYLE: usize = ENABLED + 1;
 const SAME_EFFECT: usize = LOCK_STYLE + LOCK_STYLES.len();
 const EFFECT: usize = SAME_EFFECT + 1;
-/// The same setting as SAME, in the place where the lock keys have it.
-const SAME_KEYS: usize = EFFECT + EFFECTS.len();
+/// The same setting as SAME, in the place where the lock keys and the microphone have it.
+const SAME_KEYS: usize = EFFECT + 1;
+/// The three colors of a lock key or of the microphone.
 const LOCK_COLOR: usize = SAME_KEYS + 1;
 const DETECT: usize = LOCK_COLOR + LOCK_COLOR_NAMES.len();
 const DISPLAY: usize = DETECT + 1;
@@ -118,7 +123,7 @@ const CLOSE: usize = UPDATE_NOW + 1;
 const KEEP: usize = CLOSE + 1;
 const SHORTCUT: usize = KEEP + 1;
 const POSITION: usize = SHORTCUT + 1;
-const PAD: usize = POSITION + POSITIONS.len();
+const PAD: usize = POSITION + 1;
 const HUE: usize = PAD + 1;
 const HEX: usize = HUE + 1;
 const PRESET: usize = HEX + 1;
@@ -253,7 +258,7 @@ fn bounds(id: usize) -> D2D_RECT_F {
         }
         ACCENT => area(LEFT + CONTENT - 444.0, 318.0, 232.0, 32.0),
         SAME => area(LEFT + CONTENT - 200.0, 318.0, 200.0, 32.0),
-        SAME_KEYS => area(LEFT + CONTENT - 200.0, 374.0, 200.0, 32.0),
+        SAME_KEYS => area(LEFT + CONTENT - 200.0, 328.0, 200.0, 32.0),
         COLOR..FONT => {
             let width = (CONTENT - 3.0 * GAP) / 4.0;
             area(LEFT + (id - COLOR) as f32 * (width + GAP), 354.0, width, 52.0)
@@ -266,16 +271,13 @@ fn bounds(id: usize) -> D2D_RECT_F {
 
         KEEP => area(LEFT, 128.0, CONTENT, 52.0),
         SHORTCUT => area(LEFT, 192.0, CONTENT, 52.0),
-        POSITION..PAD => third((id - POSITION) % 3, 484.0 + ((id - POSITION) / 3) as f32 * 40.0, 36.0),
+        POSITION => area(LEFT, 484.0, CONTENT, OPTION),
 
         LOCK_STYLE..SAME_EFFECT => third(id - LOCK_STYLE, 128.0, 100.0),
         SAME_EFFECT => area(LEFT + CONTENT - 270.0, 232.0, 270.0, 32.0),
-        EFFECT..SAME_KEYS => {
-            let width = (CONTENT - 5.0 * 8.0) / 6.0;
-            area(LEFT + (id - EFFECT) as f32 * (width + 8.0), 268.0, width, 92.0)
-        }
-        LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 412.0, 60.0),
-        DETECT => area(LEFT, 492.0, CONTENT, 52.0),
+        EFFECT => area(LEFT, 268.0, CONTENT, OPTION),
+        LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 366.0, 60.0),
+        DETECT => area(LEFT, 446.0, CONTENT, 52.0),
 
         DISPLAY | LIQUID | MEDIA_TIME => {
             let r = field(id);
@@ -329,18 +331,17 @@ impl View {
             return self.has(MENU);
         }
         match self {
-            View::Main => id == MENU || (NATIVE..=RESET).contains(&id) || (POSITION..PAD).contains(&id),
-            View::Mic => id == MENU || id == ENABLED || (KEEP..PAD).contains(&id),
-            View::Game => id == MENU || id == ENABLED,
-            View::Media => {
-                id == MENU || id == ENABLED || (LAYOUT..ACCENT).contains(&id) || (POSITION..PAD).contains(&id)
+            View::Main => id == MENU || (NATIVE..=RESET).contains(&id) || id == POSITION,
+            View::Mic => {
+                id == MENU || id == ENABLED || (SAME_KEYS..DETECT).contains(&id) || (KEEP..PAD).contains(&id)
             }
-            View::Brightness => {
+            View::Game => id == MENU || id == ENABLED,
+            View::Media | View::Brightness => {
                 id == MENU
                     || (LAYOUT..ACCENT).contains(&id)
                     || (SAME..FONT).contains(&id)
                     || id == ENABLED
-                    || (POSITION..PAD).contains(&id)
+                    || id == POSITION
             }
             View::Lock(lock) => {
                 id == MENU || (ENABLED..DETECT).contains(&id) || (id == DETECT && *lock == locks::FN)
@@ -365,7 +366,7 @@ fn caption(id: usize, ui: &Ui) -> String {
             let selected = if id - TAB == tab(view) { ", selecionado" } else { "" };
             format!("{}{selected}", tab_name(id - TAB))
         }
-        (SAME | SAME_KEYS, _) => on_off("Mesmas cores no volume, no brilho e em todas as teclas", config.same_colors),
+        (SAME | SAME_KEYS, _) => on_off("Mesmas cores em tudo", config.same_colors),
         (ENABLED, View::Media) => on_off("Mostrar a multimídia", config.media.enabled),
         (LAYOUT..ACCENT, View::Media) => {
             let selected = if id - LAYOUT == config.media.layout { ", selecionado" } else { "" };
@@ -375,10 +376,7 @@ fn caption(id: usize, ui: &Ui) -> String {
         (ENABLED, View::Game) => on_off("Modo Jogo", config.game_mode),
         (KEEP, _) => on_off("Manter na tela enquanto estiver mudo", config.mic.keep),
         (SHORTCUT, _) => format!("Atalho para silenciar ou ativar, {}", shortcut_state(ui)),
-        (POSITION..PAD, view) => {
-            let selected = if id - POSITION == *place(&mut { *config }, tab(view)) { ", selecionado" } else { "" };
-            format!("Posição {}{selected}", POSITIONS[id - POSITION])
-        }
+        (POSITION, view) => format!("Posição na tela: {}. Alterar", POSITIONS[chosen(config, tab(view), id)]),
         (ENABLED, View::Brightness) => on_off("Mostrar o brilho", config.brightness.enabled),
         (NATIVE, _) => on_off("Usar o layout do Glint", !config.native_volume),
         (ENABLED, View::Lock(i)) => {
@@ -389,25 +387,19 @@ fn caption(id: usize, ui: &Ui) -> String {
             format!("Estilo {}{selected}", LOCK_STYLES[id - LOCK_STYLE].name)
         }
         (SAME_EFFECT, _) => on_off("Mesmo efeito em todas as teclas", config.same_effect),
-        (EFFECT..SAME_KEYS, View::Lock(i)) => {
-            let selected = if id - EFFECT == config.locks[*i].effect { ", selecionado" } else { "" };
-            format!("Efeito {}{selected}", EFFECTS[id - EFFECT])
-        }
-        (LOCK_COLOR..DETECT, View::Lock(i)) => {
-            let color = id - LOCK_COLOR;
-            format!("Cor: {}, {}", LOCK_COLOR_NAMES[color], hex(config.shown_lock(*i).colors[color]))
+        (EFFECT, View::Lock(_)) => format!("Efeito ao pressionar: {}. Alterar", EFFECTS[chosen(config, tab(&ui.view), id)]),
+        (COLOR..FONT | LOCK_COLOR..DETECT, view) if view.has(id) => {
+            let tab = tab(view);
+            format!("Cor: {}, {}", color_name(tab, id), hex(shown_color(config, tab, id)))
         }
         (DETECT, View::Lock(_)) => format!("Tecla Fn Lock, {}", detection(ui)),
         (LAYOUT..ACCENT, view) => {
-            let (layouts, chosen, _) = design(config, tab(view));
+            let (layouts, chosen) = design(config, tab(view));
             let selected = if id - LAYOUT == chosen { ", selecionado" } else { "" };
             format!("Layout {}{selected}", layouts[id - LAYOUT].name)
         }
         (ACCENT, _) if config.accent => "Usar a cor de destaque do Windows, ligado".into(),
         (ACCENT, _) => "Usar a cor de destaque do Windows, desligado".into(),
-        (COLOR..FONT, view) => {
-            format!("Cor: {}, {}", COLOR_NAMES[id - COLOR], hex(design(config, tab(view)).2[id - COLOR]))
-        }
         (FONT, _) => format!("Fonte: {}", font_name(config)),
         (STARTUP, _) if config::starts_with_windows() => "Iniciar com o Windows, ligado".into(),
         (STARTUP, _) => "Iniciar com o Windows, desligado".into(),
@@ -475,13 +467,29 @@ fn tab_name(tab: usize) -> &'static str {
 }
 
 /// The layouts to choose from in the tab of the brightness or else of the volume,
-/// the index of the chosen one, and the colors to draw it with.
-fn design(config: &Config, tab: usize) -> (&'static [Layout; 6], usize, [COLORREF; 4]) {
+/// and the index of the chosen one.
+fn design(config: &Config, tab: usize) -> (&'static [Layout; 6], usize) {
     if tab == BRIGHTNESS_TAB {
-        (&BRIGHTNESS_LAYOUTS, config.brightness.layout, config.shown_brightness())
+        (&BRIGHTNESS_LAYOUTS, config.brightness.layout)
     } else {
-        (&LAYOUTS, config.layout, config.shown_colors())
+        (&LAYOUTS, config.layout)
     }
+}
+
+/// The color that one of the color controls of a tab shows.
+fn shown_color(config: &Config, tab: usize, id: usize) -> COLORREF {
+    match tab {
+        VOLUME_TAB => config.shown_colors()[id - COLOR],
+        MEDIA_TAB => config.shown_media()[id - COLOR],
+        BRIGHTNESS_TAB => config.shown_brightness()[id - COLOR],
+        MIC_TAB => config.shown_mic()[id - LOCK_COLOR],
+        _ => config.shown_lock(tab - FIRST_LOCK_TAB).colors[id - LOCK_COLOR],
+    }
+}
+
+/// The option of a select, POSITION or EFFECT, that is chosen in a tab.
+fn chosen(config: &Config, tab: usize, id: usize) -> usize {
+    if id == EFFECT { config.locks[tab - FIRST_LOCK_TAB].effect } else { *place(&mut { *config }, tab) }
 }
 
 /// The position that the user edits in a tab, as an index in `POSITIONS`.
@@ -505,19 +513,31 @@ fn tab(view: &View) -> usize {
         View::Lock(lock) => FIRST_LOCK_TAB + lock,
         View::Time => TIME_TAB,
 
-        // The volume and the brightness have four colors, and each lock key has three.
-        View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
-            None if *index < COLOR_NAMES.len() => VOLUME_TAB,
-            None => BRIGHTNESS_TAB,
-            Some(index) => FIRST_LOCK_TAB + index / 3,
+        View::Color(index, _) => match *index {
+            MEDIA_COLOR.. => MEDIA_TAB,
+            MIC_COLOR.. => MIC_TAB,
+            FIRST_LOCK_COLOR.. => FIRST_LOCK_TAB + (index - FIRST_LOCK_COLOR) / LOCK_COLOR_NAMES.len(),
+            index if index < COLOR_NAMES.len() => VOLUME_TAB,
+            _ => BRIGHTNESS_TAB,
         },
     }
 }
 
-fn color_name(index: usize) -> &'static str {
-    match index.checked_sub(FIRST_LOCK_COLOR) {
-        None => COLOR_NAMES[index % COLOR_NAMES.len()],
-        Some(index) => LOCK_COLOR_NAMES[index % 3],
+/// The control that opens the picker for a color, as in `Config::color`.
+fn color_control(index: usize) -> usize {
+    match index {
+        MEDIA_COLOR.. => COLOR + index - MEDIA_COLOR,
+        FIRST_LOCK_COLOR.. => LOCK_COLOR + (index - FIRST_LOCK_COLOR) % LOCK_COLOR_NAMES.len(),
+        _ => COLOR + index % COLOR_NAMES.len(),
+    }
+}
+
+/// The name of one of the color controls of a tab.
+fn color_name(tab: usize, id: usize) -> &'static str {
+    match id {
+        COLOR..FONT => COLOR_NAMES[id - COLOR],
+        LOCK_COLOR if tab == MIC_TAB => "Mudo",
+        _ => LOCK_COLOR_NAMES[id - LOCK_COLOR],
     }
 }
 
@@ -977,6 +997,49 @@ fn open_own_color(hwnd: HWND, mut config: Config, index: usize) {
     refresh(hwnd);
 }
 
+/// Opens the list of a select, POSITION or EFFECT, and waits for the choice.
+/// It is a menu of Windows, so the keyboard and screen readers work as usual.
+fn select(hwnd: HWND, id: usize) -> Result<Option<usize>> {
+    let current = UI.with_borrow(|ui| chosen(&ui.config, tab(&ui.view), id));
+    let names: &[&str] = if id == EFFECT { &EFFECTS } else { &POSITIONS };
+    unsafe {
+        let menu = CreatePopupMenu()?;
+        let fill = || -> Result<()> {
+            SetMenuInfo(menu, &MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND, hbrBack: CARD_BRUSH.with(|brush| *brush),
+                ..Default::default()
+            })?;
+            for (i, name) in names.iter().enumerate() {
+                // `paint_option` draws it. The text is for screen readers.
+                let name = HSTRING::from(*name);
+                InsertMenuItemW(menu, i as u32, true, &MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_STRING | MIIM_DATA,
+                    fType: MFT_OWNERDRAW,
+                    fState: if i == current { MFS_CHECKED } else { MFS_UNCHECKED },
+                    // 0 means that the user chose nothing.
+                    wID: i as u32 + 1,
+                    dwItemData: id,
+                    dwTypeData: PWSTR(name.as_ptr() as _),
+                    ..Default::default()
+                })?;
+            }
+            Ok(())
+        };
+        let filled = fill();
+        let button = control(hwnd, id);
+        let mut around = TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, ..Default::default() };
+        _ = GetWindowRect(button, &mut around.rcExclude);
+        let r = around.rcExclude;
+        let flags = (TPM_RETURNCMD | TPM_NONOTIFY | TPM_VERTICAL).0;
+        let choice = if filled.is_ok() { TrackPopupMenuEx(menu, flags, r.left, r.bottom, hwnd, Some(&around)).0 } else { 0 };
+        _ = DestroyMenu(menu);
+        // A click on the select closes the list. Without this, it would also open it again.
+        _ = PeekMessageW(&mut MSG::default(), Some(button), WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, PM_REMOVE);
+        filled.map(|_| (choice as usize).checked_sub(1))
+    }
+}
+
 fn click(hwnd: HWND, id: usize) -> Result<()> {
     let mut config = UI.with_borrow(|ui| ui.config);
     let current = UI.with_borrow(|ui| tab(&ui.view));
@@ -1002,10 +1065,19 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         }
         ENABLED if current == MEDIA_TAB => config.media.enabled = !config.media.enabled,
         LAYOUT..ACCENT if current == MEDIA_TAB => config.media.layout = id - LAYOUT,
-        POSITION..PAD => *place(&mut config, current) = id - POSITION,
+        POSITION | EFFECT => {
+            let Some(choice) = select(hwnd, id)? else { return Ok(()) };
+            // Fn Lock may have been detected meanwhile.
+            config = UI.with_borrow(|ui| ui.config);
+            if id == EFFECT {
+                config.set_effect(current - FIRST_LOCK_TAB, choice);
+            } else {
+                *place(&mut config, current) = choice;
+            }
+        }
         ENABLED if current == BRIGHTNESS_TAB => config.brightness.enabled = !config.brightness.enabled,
         LAYOUT..ACCENT if current != MEDIA_TAB => {
-            let (layouts, chosen, _) = design(&config, current);
+            let (layouts, chosen) = design(&config, current);
             let layout = id - LAYOUT;
             // Each layout has its usual position, unless the user chose another.
             let position = place(&mut config, current);
@@ -1018,6 +1090,14 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
             open_own_color(hwnd, config, COLOR_NAMES.len() + id - COLOR);
             return Ok(());
         }
+        COLOR..FONT if current == MEDIA_TAB => {
+            open_own_color(hwnd, config, MEDIA_COLOR + id - COLOR);
+            return Ok(());
+        }
+        LOCK_COLOR..DETECT if current == MIC_TAB => {
+            open_own_color(hwnd, config, MIC_COLOR + id - LOCK_COLOR);
+            return Ok(());
+        }
         ENABLED..DETECT if (FIRST_LOCK_TAB..TIME_TAB).contains(&current) => {
             let index = current - FIRST_LOCK_TAB;
             let lock = &mut config.locks[index];
@@ -1027,7 +1107,6 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
                     // The others take the effect of this key.
                     config.set_effect(index, config.locks[index].effect);
                 }
-                EFFECT..SAME_KEYS => config.set_effect(index, id - EFFECT),
                 ENABLED => lock.enabled = !lock.enabled,
                 LOCK_STYLE..SAME_EFFECT => lock.style = id - LOCK_STYLE,
                 _ => {
@@ -1128,8 +1207,7 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(shown), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Color(index, _) if index < FIRST_LOCK_COLOR => COLOR + index % COLOR_NAMES.len(),
-        View::Color(index, _) => LOCK_COLOR + (index - FIRST_LOCK_COLOR) % 3,
+        View::Color(index, _) => color_control(index),
         View::Font(_) => FONT,
         _ => id,
     });
@@ -1280,6 +1358,46 @@ fn lock_samples(canvas: &Canvas, config: &Config, index: usize, r: D2D_RECT_F) {
     lock_sample(canvas, index, lock, false, D2D_RECT_F { left: middle + 8.0, ..r });
 }
 
+/// The microphone, muted and not, side by side.
+fn mic_samples(canvas: &Canvas, config: &Config, r: D2D_RECT_F) {
+    let middle = (r.left + r.right) / 2.0;
+    for (muted, r) in [(true, D2D_RECT_F { right: middle - 8.0, ..r }), (false, D2D_RECT_F { left: middle + 8.0, ..r })] {
+        fit(canvas, MIC_SIZE.0, MIC_SIZE.1, r, || layout::paint_mic(canvas, muted, config.shown_mic(), false));
+    }
+}
+
+/// One of the layouts of the media, centered in `r`.
+fn media_sample(canvas: &Canvas, config: &Config, layout: usize, r: D2D_RECT_F) {
+    let design = &DESIGNS[layout];
+    fit(canvas, design.width, design.height, r, || {
+        player::paint(canvas, design, config, &player::sample(), None, false)
+    });
+}
+
+/// The icon and the name of an option of a select, POSITION or EFFECT.
+fn paint_option(canvas: &Canvas, ui: &Ui, id: usize, option: usize, color: Rgb, r: D2D_RECT_F) {
+    let (x, y, width) = (r.left + 12.0, r.top, r.right - r.left);
+    let name = if id == EFFECT {
+        let index = tab(&ui.view) - FIRST_LOCK_TAB;
+        let sample = config::Lock { effect: option, ..ui.config.shown_lock(index) };
+        // Halfway, where each one looks different. It needs room for what flies out of the key.
+        fit(canvas, 54.0, 54.0, area(x - 4.0, y, OPTION, OPTION), || {
+            layout::paint_key(canvas, index, &sample, 0.55, 9.0, 9.0, 36.0)
+        });
+        EFFECTS[option]
+    } else {
+        // The screen, with a square for each position.
+        canvas.color(GRAY, 1.0);
+        canvas.stroke(x, y + 8.0, 36.0, 28.0, 5.0, 1.5);
+        for i in 0..POSITIONS.len() {
+            canvas.color(if i == option { WHITE } else { OFF }, 1.0);
+            canvas.fill(x + 5.0 + (i % 3) as f32 * 10.5, y + 12.0 + (i / 3) as f32 * 7.5, 5.0, 5.0, 1.0);
+        }
+        POSITIONS[option]
+    };
+    text(canvas, name, 14.0, color, LEADING, area(x + 50.0, y, width - 100.0, OPTION));
+}
+
 /// Fades what has no effect with the current settings.
 fn fade(canvas: &Canvas, r: D2D_RECT_F) {
     canvas.color(rgb(BACKGROUND), 0.6);
@@ -1419,27 +1537,23 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
         View::Media => {
             heading("Posição na tela", LEFT, 458.0);
             let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
-            note("Aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume.", 334.0);
-            note("Fica na tela pelo tempo escolhido em Tempo e enquanto o mouse estiver sobre ela.", 354.0);
-            note("Usa as cores e a fonte do Volume.", 374.0);
+            heading("Cores", LEFT, 322.0);
+            note("Aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume.", 414.0);
+            note("Fica na tela pelo tempo escolhido em Tempo e enquanto o mouse estiver sobre ela.", 432.0);
             return;
         }
         View::Mic => {
-            let preview = area(LEFT, 256.0, CONTENT, 92.0);
+            let preview = area(LEFT, 540.0, CONTENT, 92.0);
             fill(canvas, preview, 12.0, rgb(CARD));
-            let colors = ui.config.shown_colors();
-            for (left, muted) in [(LEFT + 16.0, true), (LEFT + CONTENT / 2.0 + 8.0, false)] {
-                fit(canvas, MIC_SIZE.0, MIC_SIZE.1, area(left, 266.0, CONTENT / 2.0 - 24.0, 72.0), || {
-                    layout::paint_mic(canvas, muted, colors, false)
-                });
-            }
+            mic_samples(canvas, &ui.config, area(LEFT + 16.0, 550.0, CONTENT - 32.0, 72.0));
             if !ui.config.mic.enabled {
                 fade(canvas, preview);
             }
             let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
-            note("Aparece quando o microfone fica mudo ou volta, em qualquer programa que mude isso no Windows.", 360.0);
-            note("O botão de mudo de alguns programas, como o Discord, só vale dentro deles e não aparece aqui.", 380.0);
-            note("No atalho, pressione as teclas juntas. Backspace remove o atalho e Esc cancela.", 400.0);
+            note("Aparece quando o microfone fica mudo ou volta, em qualquer programa que mude isso no Windows.", 270.0);
+            note("O botão de mudo de alguns programas, como o Discord, só vale dentro deles e não aparece aqui.", 288.0);
+            note("No atalho, pressione as teclas juntas. Backspace remove o atalho e Esc cancela.", 252.0);
+            heading("Cores", LEFT, 332.0);
             heading("Posição na tela", LEFT, 458.0);
             return;
         }
@@ -1461,16 +1575,16 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
         }
         View::Lock(index) => {
             heading("Efeito ao pressionar", LEFT, 236.0);
-            heading("Cores", LEFT, 380.0);
+            heading("Cores", LEFT, 332.0);
             if *index == locks::FN {
                 let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
-                note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 556.0);
-                note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 574.0);
+                note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 510.0);
+                note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 528.0);
                 return;
             }
-            let preview = area(LEFT, 492.0, CONTENT, 120.0);
+            let preview = area(LEFT, 446.0, CONTENT, 120.0);
             fill(canvas, preview, 12.0, rgb(CARD));
-            lock_samples(canvas, &ui.config, *index, area(LEFT + 16.0, 502.0, CONTENT - 32.0, 100.0));
+            lock_samples(canvas, &ui.config, *index, area(LEFT + 16.0, 456.0, CONTENT - 32.0, 100.0));
             if !ui.config.locks[*index].enabled {
                 fade(canvas, preview);
             }
@@ -1498,19 +1612,22 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             return;
         }
         View::Color(index, _) if tab(&ui.view) > 0 => {
-            &format!("{}: {}", tab_name(tab(&ui.view)), color_name(*index))
+            let tab = tab(&ui.view);
+            &format!("{}: {}", tab_name(tab), color_name(tab, color_control(*index)))
         }
-        View::Color(index, _) => color_name(*index),
+        View::Color(index, _) => color_name(VOLUME_TAB, color_control(*index)),
         View::Font(_) => "Fonte",
     };
     text(canvas, title, 16.0, WHITE, LEADING, area(LEFT, 18.0, CONTENT, 28.0));
     fill(canvas, area(LEFT, 56.0, CONTENT, 156.0), 12.0, rgb(CARD));
     let preview = area(LEFT + 16.0, 66.0, CONTENT - 32.0, 136.0);
     match tab(&ui.view) {
-        tab @ (VOLUME_TAB | BRIGHTNESS_TAB) => {
-            let (layouts, chosen, colors) = design(&ui.config, tab);
-            sample(canvas, &layouts[chosen], colors, preview);
+        VOLUME_TAB => sample(canvas, &LAYOUTS[ui.config.layout], ui.config.shown_colors(), preview),
+        BRIGHTNESS_TAB => {
+            sample(canvas, &BRIGHTNESS_LAYOUTS[ui.config.brightness.layout], ui.config.shown_brightness(), preview)
         }
+        MEDIA_TAB => media_sample(canvas, &ui.config, ui.config.media.layout, preview),
+        MIC_TAB => mic_samples(canvas, &ui.config, preview),
         tab => lock_samples(canvas, &ui.config, tab - FIRST_LOCK_TAB, preview),
     }
 
@@ -1554,7 +1671,8 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             outline(canvas, r, 12.0, SELECTED);
         }
     };
-    let color_card = |name, color| {
+    let color_card = || {
+        let (name, color) = (color_name(tab(&ui.view), id), shown_color(config, tab(&ui.view), id));
         let middle = y + height / 2.0;
         swatch(canvas, area(x + 12.0, middle - 12.0, 24.0, 24.0), color);
         text(canvas, name, 12.0, WHITE, LEADING, area(x + 44.0, middle - 18.0, 90.0, 18.0));
@@ -1567,17 +1685,16 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     // Only the views of the lock keys have the controls that use this.
     let lock_index = tab(&ui.view).saturating_sub(FIRST_LOCK_TAB).min(locks::FN);
     let lock = &config.shown_lock(lock_index);
-    let (layouts, chosen, colors) = design(config, tab(&ui.view));
+    let (layouts, chosen_layout) = design(config, tab(&ui.view));
     // The others may still use the colors of the volume.
     let unused = if config.same_colors { LAYOUT..ACCENT } else { LAYOUT..FONT };
-    let positions = (POSITION..PAD).contains(&id);
+    let own = (LAYOUT..FONT).contains(&id) && id != SAME || id == POSITION;
     let mut faded = match ui.view {
-        View::Media => !config.media.enabled && ((LAYOUT..ACCENT).contains(&id) || positions),
-        View::Brightness => {
-            !config.brightness.enabled && ((LAYOUT..FONT).contains(&id) && id != SAME || positions)
-        }
-        View::Mic => !config.mic.enabled && (KEEP..PAD).contains(&id),
-        _ => config.native_volume && (unused.contains(&id) && id != SAME || positions),
+        View::Media => !config.media.enabled && own,
+        View::Brightness => !config.brightness.enabled && own,
+        View::Mic => !config.mic.enabled && ((LOCK_COLOR..DETECT).contains(&id) || (KEEP..PAD).contains(&id)),
+        View::Lock(_) => !lock.enabled && (LOCK_COLOR..DETECT).contains(&id),
+        _ => config.native_volume && (unused.contains(&id) && id != SAME || id == POSITION),
     };
     let small_switch = |name, on| {
         text(canvas, name, 13.0, GRAY, TRAILING, area(x, y, width - 56.0, height));
@@ -1597,18 +1714,18 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         }
         ENABLED if tab(&ui.view) == MEDIA_TAB => switch("Mostrar a multimídia", config.media.enabled),
         LAYOUT..ACCENT if tab(&ui.view) == MEDIA_TAB => {
-            let design = &DESIGNS[id - LAYOUT];
-            fit(canvas, design.width, design.height, area(x + 12.0, y + 8.0, width - 24.0, height - 36.0), || {
-                player::paint(canvas, design, config, &player::sample(), None, false)
-            });
-            option(design.name, id - LAYOUT == config.media.layout);
+            media_sample(canvas, config, id - LAYOUT, area(x + 12.0, y + 8.0, width - 24.0, height - 36.0));
+            option(DESIGNS[id - LAYOUT].name, id - LAYOUT == config.media.layout);
         }
-        POSITION..PAD => {
-            let selected = id - POSITION == *place(&mut { *config }, tab(&ui.view));
-            text(canvas, POSITIONS[id - POSITION], 13.0, if selected { WHITE } else { GRAY }, CENTER, r);
-            if selected {
-                outline(canvas, r, 12.0, SELECTED);
+        POSITION | EFFECT => {
+            paint_option(canvas, ui, id, chosen(config, tab(&ui.view), id), WHITE, r);
+            let tip = Vector2 { x: x + width - 22.0, y: y + height / 2.0 + 2.5 };
+            canvas.color(GRAY, 1.0);
+            for side in [-5.0, 5.0] {
+                canvas.line(Vector2 { x: tip.x + side, y: tip.y - 5.0 }, tip, 1.5);
             }
+            // Without an icon there is no effect to see.
+            faded |= id == EFFECT && (!lock.enabled || lock.style == 0);
         }
         ENABLED if tab(&ui.view) == MIC_TAB => switch("Mostrar e controlar o microfone", config.mic.enabled),
         ENABLED if tab(&ui.view) == GAME_TAB => switch("Modo Jogo", config.game_mode),
@@ -1628,21 +1745,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             faded = !lock.enabled;
         }
         SAME_EFFECT => small_switch("Mesmo efeito em todas as teclas", config.same_effect),
-        EFFECT..SAME_KEYS => {
-            let effect = id - EFFECT;
-            let sample = config::Lock { effect, ..*lock };
-            // Halfway, where each one looks different. It needs room for what flies out of the key.
-            fit(canvas, 60.0, 60.0, area(x, y + 6.0, width, 58.0), || {
-                layout::paint_key(canvas, lock_index, &sample, 0.55, 12.0, 12.0, 36.0)
-            });
-            option(EFFECTS[effect], effect == lock.effect);
-            // Without an icon there is nothing to see.
-            faded = !lock.enabled || lock.style == 0;
-        }
-        LOCK_COLOR..DETECT => {
-            color_card(LOCK_COLOR_NAMES[id - LOCK_COLOR], lock.colors[id - LOCK_COLOR]);
-            faded = !lock.enabled;
-        }
+        COLOR..FONT | LOCK_COLOR..DETECT => color_card(),
         DETECT => {
             text(canvas, "Tecla Fn Lock", 14.0, WHITE, LEADING, area(x + 16.0, y, 200.0, height));
             let color = if ui.detecting { SELECTED } else { GRAY };
@@ -1650,11 +1753,9 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
         }
         LAYOUT..ACCENT => {
             let index = id - LAYOUT;
+            let colors = if tab(&ui.view) == BRIGHTNESS_TAB { config.shown_brightness() } else { config.shown_colors() };
             sample(canvas, &layouts[index], colors, area(x + 12.0, y + 8.0, width - 24.0, height - 36.0));
-            option(layouts[index].name, index == chosen);
-        }
-        COLOR..FONT => {
-            color_card(COLOR_NAMES[id - COLOR], colors[id - COLOR]);
+            option(layouts[index].name, index == chosen_layout);
         }
         FONT => {
             canvas.color(WHITE, 1.0);
@@ -1722,6 +1823,32 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     }
     if focused && id != MENU {
         outline(canvas, r, 12.0, WHITE);
+    }
+}
+
+/// Draws an option in the list of a select.
+fn draw_option(hwnd: HWND, item: &DRAWITEMSTRUCT) {
+    let r = item.rcItem;
+    let (width, height) = (r.right - r.left, r.bottom - r.top);
+    let id = item.itemData;
+    let option = item.itemID as usize - 1;
+    unsafe {
+        _ = OffsetViewportOrgEx(item.hDC, r.left, r.top, None);
+        _ = draw(hwnd, item.hDC, RECT { right: width, bottom: height, ..Default::default() }, |canvas, ui| {
+            let r = area(0.0, 0.0, width as f32 * 96.0 / GetDpiForWindow(hwnd) as f32, OPTION);
+            fill(canvas, area(0.0, 0.0, WIDTH, OPTION + 1.0), 0.0, rgb(CARD));
+            let selected = option == chosen(&ui.config, tab(&ui.view), id);
+            let row = area(4.0, 2.0, r.right - 8.0, OPTION - 4.0);
+            if item.itemState.0 & ODS_SELECTED.0 != 0 {
+                fill(canvas, row, 8.0, PRESSED);
+            }
+            if selected {
+                canvas.color(SELECTED, 0.18);
+                canvas.fill(row.left, row.top, row.right - row.left, row.bottom - row.top, 8.0);
+            }
+            paint_option(canvas, ui, id, option, if selected { WHITE } else { mix_rgb(GRAY, WHITE, 0.5) }, r);
+        });
+        _ = OffsetViewportOrgEx(item.hDC, -r.left, -r.top, None);
     }
 }
 
@@ -1872,11 +1999,24 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_DRAWITEM => {
             // Windows guarantees this pointer for WM_DRAWITEM.
             let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+            if item.CtlType == ODT_MENU {
+                draw_option(hwnd, item);
+                return LRESULT(1);
+            }
             let id = item.CtlID as usize;
             let rect = px_rect(bounds(id), unsafe { GetDpiForWindow(hwnd) });
             _ = draw(hwnd, item.hDC, rect, |canvas, ui| paint_button(canvas, ui, id, item.itemState));
             return LRESULT(1);
         }
+        WM_MEASUREITEM => unsafe {
+            // Windows guarantees this pointer for WM_MEASUREITEM. Only the lists of the selects ask.
+            let item = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+            let dpi = GetDpiForWindow(hwnd);
+            // Windows adds the room for a check mark.
+            item.itemWidth = (px(CONTENT, dpi) - GetSystemMetricsForDpi(SM_CXMENUCHECK, dpi)) as u32;
+            item.itemHeight = px(OPTION, dpi) as u32;
+            return LRESULT(1);
+        },
         // We paint the whole button. Without this, Windows first fills it with light gray.
         WM_CTLCOLORBTN => return LRESULT(unsafe { GetStockObject(NULL_BRUSH) }.0 as isize),
         WM_CTLCOLOREDIT => unsafe {
@@ -2027,8 +2167,10 @@ mod tests {
     #[test]
     fn colors_belong_to_their_tab() {
         let tab_of = |index| tab(&View::Color(index, Hsv::from_rgb(WHITE)));
-        assert_eq!([0, 3, 4, 7, 8, 10, 11, 19].map(tab_of), [0, 0, 2, 2, 4, 4, 5, 7]);
-        assert_eq!((color_name(3), color_name(4), color_name(11), color_name(19)), ("Texto", "Início do nível", "Ativo", "Texto"));
+        assert_eq!([0, 3, 4, 7, 8, 10, 11, 19, 20, 22, 23, 26].map(tab_of), [0, 0, 2, 2, 4, 4, 5, 7, 3, 3, 1, 1]);
+        let name_of = |index| color_name(tab_of(index), color_control(index));
+        let names = ["Texto", "Início do nível", "Ativo", "Texto", "Mudo", "Texto", "Início do nível", "Texto"];
+        assert_eq!([3, 4, 11, 19, 20, 22, 23, 26].map(name_of), names);
     }
 
     #[test]
@@ -2040,6 +2182,18 @@ mod tests {
             let popup: Vec<_> = (MENU..=APPLY).filter(|&id| answer.has(id)).map(bounds).collect();
             assert!(popup.iter().all(|r| r.left > POPUP.left && r.right < POPUP.right && r.bottom < POPUP.bottom));
             assert!(popup.windows(2).all(|r| r[0].right <= r[1].left));
+        }
+    }
+
+    #[test]
+    fn every_view_has_captions_for_its_controls() {
+        for tab in 0..=GAME_TAB {
+            UI.with_borrow_mut(|ui| ui.view = tab_view(tab));
+            // Also asks for the controls that the view does not have, as `refresh` does.
+            UI.with_borrow(|ui| {
+                let empty = |&id: &usize| caption(id, ui).is_empty() && ui.view.has(id) && !FIELDS.contains(&id);
+                assert_eq!((MENU..=APPLY).find(empty), None, "{}", tab_name(tab));
+            });
         }
     }
 

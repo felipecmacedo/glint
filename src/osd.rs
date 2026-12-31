@@ -226,7 +226,7 @@ impl Osd {
                 Shown::Lock(index, on) => {
                     layout::paint_lock(canvas, index, &config.shown_lock(index), on, self.light, true);
                 }
-                Shown::Mic(muted) => layout::paint_mic(canvas, muted, config.shown_colors(), true),
+                Shown::Mic(muted) => layout::paint_mic(canvas, muted, config.shown_mic(), true),
                 Shown::Volume => {
                     let state = State { level: self.level, mute: self.mute, muted: self.muted };
                     layout::paint(canvas, &LAYOUTS[config.layout], config.shown_colors(), state, true);

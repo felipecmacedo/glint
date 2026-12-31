@@ -85,7 +85,7 @@ pub fn sample() -> Track {
 
 /// Draws a layout with its top left corner at the origin. `hover` is the button under the mouse.
 pub fn paint(canvas: &Canvas, design: &Design, config: &Config, track: &Track, hover: Option<usize>, shadow: bool) {
-    let [start, end, background, text] = config.shown_colors().map(rgb);
+    let [start, end, background, text] = config.shown_media().map(rgb);
     card(canvas, design.width, design.height, design.radius, background, text, shadow);
     let scene = Scene { canvas, track, start, end, background, text };
     (design.paint)(&scene);

@@ -12,7 +12,7 @@ Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele sub
 - **Nove posições na tela** para o volume, o brilho, a multimídia e o microfone, cada um com a sua.
 - **Microfone:** mostra quando ele fica mudo ou volta, com um atalho para silenciar e ativar. O aviso de mudo pode ficar fixo na tela.
 - **Modo Jogo:** não mostra nada enquanto um jogo estiver em primeiro plano.
-- **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
+- **Cores e fonte personalizáveis**, com cores próprias para o volume, o brilho, a multimídia, o microfone e cada tecla, e com a opção de seguir a cor de destaque do Windows.
 - **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
 - **Seis efeitos nas teclas:** Líquido, Onda, Giro, Pixels, Salto e Faíscas. Cada tecla pode ter o seu, ou todas usam o mesmo.
 - **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela, quanto dura o efeito das teclas e quanto a multimídia fica na tela. Cada um tem um botão para voltar ao padrão.

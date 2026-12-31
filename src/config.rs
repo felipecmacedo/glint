@@ -38,7 +38,7 @@ pub struct Brightness {
     pub colors: [COLORREF; 4],
 }
 
-/// The display of what is playing. It takes the colors of the volume.
+/// The display of what is playing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Media {
     pub enabled: bool,
@@ -46,9 +46,11 @@ pub struct Media {
     pub layout: usize,
     /// Index in `POSITIONS`.
     pub position: usize,
+    /// As in `Config::colors`.
+    pub colors: [COLORREF; 4],
 }
 
-/// The microphone. It takes the colors of the volume.
+/// The microphone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mic {
     pub enabled: bool,
@@ -58,6 +60,8 @@ pub struct Mic {
     pub position: usize,
     /// The key that mutes it, times 256, plus its modifiers as in `HOT_KEY_MODIFIERS`. Or 0 for none.
     pub shortcut: u32,
+    /// Muted, background and text.
+    pub colors: [COLORREF; 3],
 }
 
 const LOCK_VALUES: [PCWSTR; 4] = [w!("CapsLock"), w!("NumLock"), w!("ScrollLock"), w!("FnLock")];
@@ -84,7 +88,7 @@ pub struct Config {
     pub game_mode: bool,
     pub brightness: Brightness,
     pub locks: [Lock; 4],
-    /// Whether the brightness and the lock keys take the colors of the volume instead of their own.
+    /// Whether all the other displays take the colors of the volume instead of their own.
     pub same_colors: bool,
     /// Whether the lock keys always change their effect together.
     pub same_effect: bool,
@@ -112,9 +116,9 @@ impl Default for Config {
         let locks = [lock, lock, lock, Lock { enabled: false, ..lock }];
         Config {
             display_ms: 1500, liquid_ms: 800, media_ms: 4000, native_volume: false, same_effect: false,
-            media: Media { enabled: true, layout: 0, position: 2 },
+            media: Media { enabled: true, layout: 0, position: 2, colors },
             // Ctrl + Alt + M.
-            mic: Mic { enabled: true, keep: false, position: 1, shortcut: 0x4D03 }, game_mode: false,
+            mic: Mic { enabled: true, keep: false, position: 1, shortcut: 0x4D03, colors: lock.colors }, game_mode: false,
             position: LAYOUTS[0].home(),
             brightness: Brightness { enabled: true, layout: 0, position: BRIGHTNESS_LAYOUTS[0].home(), colors }, locks, same_colors: false, fn_key: 0, layout: 0,
             accent: false, colors, font,
@@ -140,14 +144,21 @@ impl Config {
     pub fn shown_lock(&self, index: usize) -> Lock {
         let mut lock = self.locks[index];
         if self.same_colors {
-            let [_, on, background, text] = self.shown_colors();
-            lock.colors = [on, background, text];
+            lock.colors = without_start(self.shown_colors());
         }
         lock
     }
 
     pub fn shown_brightness(&self) -> [COLORREF; 4] {
         if self.same_colors { self.shown_colors() } else { self.brightness.colors }
+    }
+
+    pub fn shown_media(&self) -> [COLORREF; 4] {
+        if self.same_colors { self.shown_colors() } else { self.media.colors }
+    }
+
+    pub fn shown_mic(&self) -> [COLORREF; 3] {
+        if self.same_colors { without_start(self.shown_colors()) } else { self.mic.colors }
     }
 
     /// Chooses the effect of a lock key, and of the others too with `same_effect`.
@@ -162,15 +173,20 @@ impl Config {
     pub fn separate_colors(&mut self) {
         self.brightness.colors = self.shown_brightness();
         self.locks = std::array::from_fn(|i| self.shown_lock(i));
+        self.media.colors = self.shown_media();
+        self.mic.colors = self.shown_mic();
         self.same_colors = false;
     }
 
-    /// Each color that the user can edit: those of the volume, of the brightness, and of each lock key.
+    /// Each color that the user can edit: those of the volume, of the brightness,
+    /// of each lock key, of the microphone, and of the media.
     pub fn color(&mut self, index: usize) -> &mut COLORREF {
         match index {
             0..4 => &mut self.colors[index],
             4..8 => &mut self.brightness.colors[index - 4],
-            _ => &mut self.locks[(index - 8) / 3].colors[(index - 8) % 3],
+            8..20 => &mut self.locks[(index - 8) / 3].colors[(index - 8) % 3],
+            20..23 => &mut self.mic.colors[index - 20],
+            _ => &mut self.media.colors[index - 23],
         }
     }
 
@@ -208,7 +224,9 @@ impl Config {
             && (layout as usize) < DESIGNS.len()
             && (position as usize) < POSITIONS.len()
         {
-            config.media = Media { enabled: enabled == 1, layout: layout as usize, position: position as usize };
+            config.media = Media {
+                enabled: enabled == 1, layout: layout as usize, position: position as usize, ..config.media
+            };
         }
         if let Some([enabled, layout, colors @ ..]) = read::<[u32; 6]>(key, w!("Brightness"), RRF_RT_REG_BINARY)
             && (layout as usize) < BRIGHTNESS_LAYOUTS.len()
@@ -232,8 +250,16 @@ impl Config {
             && (position as usize) < POSITIONS.len()
             && shortcut <= 0xFFFF
         {
-            config.mic = Mic { enabled: enabled == 1, keep: keep == 1, position: position as usize, shortcut };
+            config.mic = Mic {
+                enabled: enabled == 1, keep: keep == 1, position: position as usize, shortcut, ..config.mic
+            };
         }
+        // Older versions gave both the colors of the volume.
+        let volume = config.shown_colors();
+        config.media.colors = read::<[u32; 4]>(key, w!("MediaColors"), RRF_RT_REG_BINARY)
+            .map_or(volume, |colors| colors.map(|c| COLORREF(c & 0xFFFFFF)));
+        config.mic.colors = read::<[u32; 3]>(key, w!("MicColors"), RRF_RT_REG_BINARY)
+            .map_or(without_start(volume), |colors| colors.map(|c| COLORREF(c & 0xFFFFFF)));
         for (lock, name) in config.locks.iter_mut().zip(LOCK_VALUES) {
             if let Some([enabled, style, colors @ ..]) = read::<[u32; 5]>(key, name, RRF_RT_REG_BINARY)
                 && (style as usize) < LOCK_STYLES.len()
@@ -267,11 +293,13 @@ impl Config {
         write(key, w!("MediaMs"), REG_DWORD, &self.media_ms)?;
         write(key, w!("SameEffect"), REG_DWORD, &(self.same_effect as u32))?;
         write(key, w!("LockEffects"), REG_BINARY, &self.locks.map(|lock| lock.effect as u32))?;
-        let Media { enabled, layout, position } = self.media;
+        let Media { enabled, layout, position, colors } = self.media;
+        write(key, w!("MediaColors"), REG_BINARY, &colors)?;
         write(key, w!("Media"), REG_BINARY, &[enabled as u32, layout as u32, position as u32])?;
         write(key, w!("GameMode"), REG_DWORD, &(self.game_mode as u32))?;
         write(key, w!("Position"), REG_DWORD, &(self.position as u32))?;
-        let Mic { enabled, keep, position, shortcut } = self.mic;
+        let Mic { enabled, keep, position, shortcut, colors } = self.mic;
+        write(key, w!("MicColors"), REG_BINARY, &colors)?;
         write(key, w!("Mic"), REG_BINARY, &[enabled as u32, keep as u32, position as u32, shortcut])?;
         let Brightness { enabled, layout, position, colors } = self.brightness;
         write(key, w!("BrightnessPosition"), REG_DWORD, &(position as u32))?;
@@ -298,6 +326,11 @@ pub fn set_fn_lock(on: bool) -> Result<()> {
 /// The level goes from a light tint of the accent color to the color itself.
 fn with_accent([_, _, background, text]: [COLORREF; 4], accent: COLORREF) -> [COLORREF; 4] {
     [colorref(mix_rgb(rgb(accent), [1.0; 3], 0.7)), accent, background, text]
+}
+
+/// The colors for what shows no level: the end of the level, the background and the text.
+fn without_start([_, end, background, text]: [COLORREF; 4]) -> [COLORREF; 3] {
+    [end, background, text]
 }
 
 /// Reads a value only if it has exactly the size of `T`: plain integers, for which any bytes are valid.
@@ -368,14 +401,16 @@ mod tests {
     }
 
     #[test]
-    fn lock_keys_can_share_the_volume_colors() {
+    fn other_displays_can_share_the_volume_colors() {
         let mut config = Config { colors: [1, 2, 3, 4].map(COLORREF), ..Default::default() };
         assert_eq!(config.shown_lock(1), config.locks[1]);
         config.same_colors = true;
         assert_eq!(config.shown_lock(1), Lock { colors: [2, 3, 4].map(COLORREF), ..config.locks[1] });
-        assert_eq!(config.shown_brightness(), config.colors);
+        assert_eq!((config.shown_brightness(), config.shown_media()), (config.colors, config.colors));
+        assert_eq!(config.shown_mic(), [2, 3, 4].map(COLORREF));
         config.separate_colors();
         assert_eq!((config.brightness.colors, config.locks[3].colors[0]), (config.colors, COLORREF(2)));
+        assert_eq!((config.media.colors, config.mic.colors), (config.colors, [2, 3, 4].map(COLORREF)));
     }
 
     #[test]
@@ -395,10 +430,11 @@ mod tests {
         config.locks[1] = Lock { enabled: false, style: 1, effect: 5, colors: [5, 6, 7].map(COLORREF) };
         (config.media_ms, config.same_effect) = (9000, true);
         config.brightness = Brightness { enabled: false, layout: 5, position: 0, colors: [8, 9, 10, 11].map(COLORREF) };
-        config.mic = Mic { enabled: false, keep: true, position: 6, shortcut: 0x7802 };
+        config.mic = Mic { enabled: false, keep: true, position: 6, shortcut: 0x7802, colors: [12, 13, 14].map(COLORREF) };
         (config.position, config.game_mode) = (3, true);
-        config.media = Media { enabled: false, layout: 5, position: 8 };
+        config.media = Media { enabled: false, layout: 5, position: 8, colors: [15, 16, 17, 18].map(COLORREF) };
         assert_eq!((*config.color(4 + 4 + 3 + 2), *config.color(4 + 1)), (COLORREF(7), COLORREF(9)));
+        assert_eq!((*config.color(22), *config.color(23)), (COLORREF(14), COLORREF(15)));
         config.colors[1] = COLORREF(0x123456);
         config.save_to(key).unwrap();
         assert_eq!(Config::load_from(key), config);
@@ -414,13 +450,17 @@ mod tests {
         // As in a version that had no positions, with a vertical layout.
         write(key, w!("Brightness"), REG_BINARY, &[1u32, 5, 0, 0, 0, 0]).unwrap();
         delete(key, w!("BrightnessPosition")).unwrap();
+        // As in a version where the media and the microphone had no colors.
+        delete(key, w!("MediaColors")).unwrap();
+        delete(key, w!("MicColors")).unwrap();
         let old = Config::load_from(key);
-        assert_eq!((old.brightness.position, old.position, old.mic), (5, 3, Config::default().mic));
+        let volume = old.shown_colors();
+        assert_eq!((old.brightness.position, old.position, old.mic), (5, 3, Mic { colors: without_start(volume), ..Config::default().mic }));
         delete(key, w!("Brightness")).unwrap();
         let loaded = Config::load_from(key);
         assert_eq!(loaded.locks[1], Config::default().locks[1]);
         assert_eq!(loaded.brightness, Config::default().brightness);
-        assert_eq!(loaded.media, Config::default().media);
+        assert_eq!(loaded.media, Media { colors: volume, ..Config::default().media });
         assert_eq!((loaded.display_ms, loaded.liquid_ms), (1500, 0));
         assert_eq!((loaded.layout, loaded.font), (0, Config::default().font));
         unsafe { _ = RegDeleteKeyW(HKEY_CURRENT_USER, key) };
