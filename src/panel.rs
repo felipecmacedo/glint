@@ -7,10 +7,11 @@
 use crate::{
     ICON, WM_CONFIG, WM_UPDATE,
     canvas::*,
-    config::{self, Config, DISPLAY_MS, LIQUID_MS},
-    layout::{self, BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES, Layout, State},
+    config::{self, Config, DISPLAY_MS, LIQUID_MS, MEDIA_MS},
+    layout::{self, BRIGHTNESS_LAYOUTS, EFFECTS, LAYOUTS, LOCK_STYLES, Layout, State},
     locks, osd,
     picker::*,
+    player::{self, DESIGNS, POSITIONS},
     update::{self, Version},
 };
 use std::{cell::{Cell, RefCell}, ops::RangeInclusive, time::Instant};
@@ -73,8 +74,9 @@ const PRESETS: [u32; 12] = [
 
 // The tabs, from top to bottom in the menu.
 pub const VOLUME_TAB: usize = 0;
-pub const BRIGHTNESS_TAB: usize = 1;
-pub const FIRST_LOCK_TAB: usize = 2;
+pub const MEDIA_TAB: usize = 1;
+pub const BRIGHTNESS_TAB: usize = 2;
+pub const FIRST_LOCK_TAB: usize = 3;
 pub const TIME_TAB: usize = FIRST_LOCK_TAB + locks::NAMES.len();
 
 // Control ids. 1 and 2 are Enter and Esc.
@@ -91,21 +93,26 @@ const STARTUP: usize = FONT + 1;
 const RESET: usize = STARTUP + 1;
 const ENABLED: usize = RESET + 1;
 const LOCK_STYLE: usize = ENABLED + 1;
-const LOCK_COLOR: usize = LOCK_STYLE + LOCK_STYLES.len();
+const SAME_EFFECT: usize = LOCK_STYLE + LOCK_STYLES.len();
+const EFFECT: usize = SAME_EFFECT + 1;
+const LOCK_COLOR: usize = EFFECT + EFFECTS.len();
 const DETECT: usize = LOCK_COLOR + LOCK_COLOR_NAMES.len();
 const DISPLAY: usize = DETECT + 1;
 const LIQUID: usize = DISPLAY + 1;
+const MEDIA_TIME: usize = LIQUID + 1;
 /// Restore the default of the time field with the same distance from DISPLAY.
-const RESET_DISPLAY: usize = LIQUID + 1;
+const RESET_DISPLAY: usize = MEDIA_TIME + 1;
 const RESET_LIQUID: usize = RESET_DISPLAY + 1;
-const INSTALL: usize = RESET_LIQUID + 1;
+const RESET_MEDIA: usize = RESET_LIQUID + 1;
+const INSTALL: usize = RESET_MEDIA + 1;
 const LINK: usize = INSTALL + 1;
 const CHECK: usize = LINK + 1;
 // The buttons of the pop-up.
 const NOT_NOW: usize = CHECK + 1;
 const UPDATE_NOW: usize = NOT_NOW + 1;
 const CLOSE: usize = UPDATE_NOW + 1;
-const PAD: usize = CLOSE + 1;
+const POSITION: usize = CLOSE + 1;
+const PAD: usize = POSITION + POSITIONS.len();
 const HUE: usize = PAD + 1;
 const HEX: usize = HUE + 1;
 const PRESET: usize = HEX + 1;
@@ -116,10 +123,11 @@ const NEXT_FACE: usize = PREVIOUS_FACE + 1;
 const CANCEL: usize = NEXT_FACE + 1;
 const APPLY: usize = CANCEL + 1;
 /// The text fields.
-const FIELDS: [usize; 4] = [DISPLAY, LIQUID, HEX, SEARCH];
+const FIELDS: [usize; 5] = [DISPLAY, LIQUID, MEDIA_TIME, HEX, SEARCH];
 
 enum View {
     Main,
+    Media,
     Brightness,
     /// The settings of the lock key with this index.
     Lock(usize),
@@ -243,16 +251,23 @@ fn bounds(id: usize) -> D2D_RECT_F {
             area(LEFT + (id - STARTUP) as f32 * (width + GAP), 584.0, width, 52.0)
         }
 
-        LOCK_STYLE..LOCK_COLOR => third(id - LOCK_STYLE, 260.0, 112.0),
+        POSITION..PAD => third((id - POSITION) % 3, 404.0 + ((id - POSITION) / 3) as f32 * 48.0, 40.0),
+
+        LOCK_STYLE..SAME_EFFECT => third(id - LOCK_STYLE, 128.0, 100.0),
+        SAME_EFFECT => area(LEFT + CONTENT - 270.0, 232.0, 270.0, 32.0),
+        EFFECT..LOCK_COLOR => {
+            let width = (CONTENT - 5.0 * 8.0) / 6.0;
+            area(LEFT + (id - EFFECT) as f32 * (width + 8.0), 268.0, width, 92.0)
+        }
         LOCK_COLOR..DETECT => third(id - LOCK_COLOR, 412.0, 60.0),
         DETECT => area(LEFT, 492.0, CONTENT, 52.0),
 
-        DISPLAY | LIQUID => {
+        DISPLAY | LIQUID | MEDIA_TIME => {
             let r = field(id);
             area(r.left + 12.0, r.top + 10.0, 52.0, 20.0)
         }
 
-        RESET_DISPLAY | RESET_LIQUID => {
+        RESET_DISPLAY | RESET_LIQUID | RESET_MEDIA => {
             let r = field(id - RESET_DISPLAY + DISPLAY);
             area(r.left - 44.0, r.top + 2.0, 36.0, 36.0)
         }
@@ -287,7 +302,7 @@ fn bounds(id: usize) -> D2D_RECT_F {
 fn field(id: usize) -> D2D_RECT_F {
     match id {
         HEX => area(SIDE, PICKER_TOP, WIDTH - LEFT - SIDE, 44.0),
-        DISPLAY | LIQUID => area(LEFT + CONTENT - 122.0, 82.0 + (id - DISPLAY) as f32 * 88.0, 106.0, 40.0),
+        DISPLAY | LIQUID | MEDIA_TIME => area(LEFT + CONTENT - 122.0, 82.0 + (id - DISPLAY) as f32 * 88.0, 106.0, 40.0),
         _ => area(LEFT, PICKER_TOP, CONTENT, 44.0),
     }
 }
@@ -300,6 +315,9 @@ impl View {
         }
         match self {
             View::Main => id == MENU || (NATIVE..=RESET).contains(&id),
+            View::Media => {
+                id == MENU || id == ENABLED || (LAYOUT..ACCENT).contains(&id) || (POSITION..PAD).contains(&id)
+            }
             View::Brightness => {
                 id == MENU || (LAYOUT..ACCENT).contains(&id) || (SAME..FONT).contains(&id) || id == ENABLED
             }
@@ -327,14 +345,28 @@ fn caption(id: usize, ui: &Ui) -> String {
             format!("{}{selected}", tab_name(id - TAB))
         }
         (SAME, _) => on_off("Mesmas cores no volume, no brilho e em todas as teclas", config.same_colors),
+        (ENABLED, View::Media) => on_off("Mostrar a multimídia", config.media.enabled),
+        (LAYOUT..ACCENT, View::Media) => {
+            let selected = if id - LAYOUT == config.media.layout { ", selecionado" } else { "" };
+            format!("Layout {}{selected}", DESIGNS[id - LAYOUT].name)
+        }
+        (POSITION..PAD, _) => {
+            let selected = if id - POSITION == config.media.position { ", selecionado" } else { "" };
+            format!("Posição {}{selected}", POSITIONS[id - POSITION])
+        }
         (ENABLED, View::Brightness) => on_off("Mostrar o brilho", config.brightness.enabled),
         (NATIVE, _) => on_off("Usar o layout do Glint", !config.native_volume),
         (ENABLED, View::Lock(i)) => {
             on_off(&format!("Mostrar o {}", locks::NAMES[*i]), config.locks[*i].enabled)
         }
-        (LOCK_STYLE..LOCK_COLOR, View::Lock(i)) => {
+        (LOCK_STYLE..SAME_EFFECT, View::Lock(i)) => {
             let selected = if id - LOCK_STYLE == config.locks[*i].style { ", selecionado" } else { "" };
             format!("Estilo {}{selected}", LOCK_STYLES[id - LOCK_STYLE].name)
+        }
+        (SAME_EFFECT, _) => on_off("Mesmo efeito em todas as teclas", config.same_effect),
+        (EFFECT..LOCK_COLOR, View::Lock(i)) => {
+            let selected = if id - EFFECT == config.locks[*i].effect { ", selecionado" } else { "" };
+            format!("Efeito {}{selected}", EFFECTS[id - EFFECT])
         }
         (LOCK_COLOR..DETECT, View::Lock(i)) => {
             let color = id - LOCK_COLOR;
@@ -361,7 +393,8 @@ fn caption(id: usize, ui: &Ui) -> String {
         (HUE, View::Color(_, c)) => format!("Matiz {:.0} graus", c.hue * 360.0),
 
         (RESET_DISPLAY, _) => format!("Restaurar o tempo de exibição, {} ms", Config::default().display_ms),
-        (RESET_LIQUID, _) => format!("Restaurar o tempo do líquido, {} ms", Config::default().liquid_ms),
+        (RESET_LIQUID, _) => format!("Restaurar o tempo do efeito, {} ms", Config::default().liquid_ms),
+        (RESET_MEDIA, _) => format!("Restaurar o tempo da multimídia, {} ms", Config::default().media_ms),
         (INSTALL, _) => "Instalar a nova versão".into(),
         // Only this text reaches a screen reader, so it has all that the menu tells about the program.
         (LINK, _) => {
@@ -406,6 +439,7 @@ fn message(answer: Answer) -> [String; 2] {
 fn tab_name(tab: usize) -> &'static str {
     match tab {
         VOLUME_TAB => "Volume",
+        MEDIA_TAB => "Multimídia",
         BRIGHTNESS_TAB => "Brilho",
         TIME_TAB => "Tempo",
 
@@ -427,13 +461,15 @@ fn design(config: &Config, tab: usize) -> (&'static [Layout; 6], usize, [COLORRE
 fn tab(view: &View) -> usize {
     match view {
         View::Main | View::Font(_) => VOLUME_TAB,
+        View::Media => MEDIA_TAB,
         View::Brightness => BRIGHTNESS_TAB,
         View::Lock(lock) => FIRST_LOCK_TAB + lock,
         View::Time => TIME_TAB,
 
         // The volume and the brightness have four colors, and each lock key has three.
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
-            None => index / COLOR_NAMES.len(),
+            None if *index < COLOR_NAMES.len() => VOLUME_TAB,
+            None => BRIGHTNESS_TAB,
             Some(index) => FIRST_LOCK_TAB + index / 3,
         },
     }
@@ -528,7 +564,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
                 PAD | HUE | LIST => (SURFACE_CLASS, 0),
                 HEX => (w!("EDIT"), ES_AUTOHSCROLL | ES_UPPERCASE),
                 SEARCH => (w!("EDIT"), ES_AUTOHSCROLL),
-                DISPLAY | LIQUID => (w!("EDIT"), ES_NUMBER | ES_RIGHT),
+                DISPLAY | LIQUID | MEDIA_TIME => (w!("EDIT"), ES_NUMBER | ES_RIGHT),
                 _ => (w!("BUTTON"), BS_OWNERDRAW),
             };
             CreateWindowExW(
@@ -536,7 +572,7 @@ pub fn run(osd_window: HWND) -> Result<()> {
                 0, 0, 0, 0, Some(hwnd), Some(HMENU(id as _)), Some(instance), None,
             )?;
         }
-        for (id, limit) in [(HEX, 7), (SEARCH, 40), (DISPLAY, 5), (LIQUID, 5)] {
+        for (id, limit) in [(HEX, 7), (SEARCH, 40), (DISPLAY, 5), (LIQUID, 5), (MEDIA_TIME, 5)] {
             SendMessageW(control(hwnd, id), EM_SETLIMITTEXT, Some(WPARAM(limit)), None);
         }
         place_controls(hwnd);
@@ -674,7 +710,7 @@ fn move_menu(hwnd: HWND) {
 fn refresh(hwnd: HWND) {
     update_captions(hwnd, MENU..=APPLY);
     update_hex(hwnd);
-    for id in [DISPLAY, LIQUID] {
+    for id in [DISPLAY, LIQUID, MEDIA_TIME] {
         let current = UI.with_borrow_mut(|ui| *time(&mut ui.config, id).0);
         if text_of(hwnd, id).parse() != Ok(current) {
             unsafe { _ = SetWindowTextW(control(hwnd, id), &HSTRING::from(current.to_string())) };
@@ -695,7 +731,11 @@ fn update_captions(hwnd: HWND, ids: impl Iterator<Item = usize>) {
 
 /// The setting that a time field edits, and what it can be.
 fn time(config: &mut Config, id: usize) -> (&mut u32, RangeInclusive<u32>) {
-    if id == DISPLAY { (&mut config.display_ms, DISPLAY_MS) } else { (&mut config.liquid_ms, LIQUID_MS) }
+    match id {
+        DISPLAY => (&mut config.display_ms, DISPLAY_MS),
+        LIQUID => (&mut config.liquid_ms, LIQUID_MS),
+        _ => (&mut config.media_ms, MEDIA_MS),
+    }
 }
 
 /// Saves the typed time. While the user still types, only a valid one counts;
@@ -711,7 +751,8 @@ fn edit_time(hwnd: HWND, id: usize, finished: bool) -> Result<()> {
     });
     if let Some(config) = config {
         config.save()?;
-        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(TIME_TAB), LPARAM(0))? };
+        let shown = if id == MEDIA_TIME { MEDIA_TAB } else { TIME_TAB };
+        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(shown), LPARAM(0))? };
     }
     // Also when saved, because the button beside the field shows whether the time is the default.
     if finished || config.is_some() {
@@ -793,6 +834,7 @@ fn set_update(hwnd: HWND, update: Update) {
 fn tab_view(tab: usize) -> View {
     match tab {
         VOLUME_TAB => View::Main,
+        MEDIA_TAB => View::Media,
         BRIGHTNESS_TAB => View::Brightness,
         TIME_TAB => View::Time,
 
@@ -826,6 +868,9 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         }
         NATIVE => config.native_volume = !config.native_volume,
         SAME => config.same_colors = !config.same_colors,
+        ENABLED if current == MEDIA_TAB => config.media.enabled = !config.media.enabled,
+        LAYOUT..ACCENT if current == MEDIA_TAB => config.media.layout = id - LAYOUT,
+        POSITION..PAD => config.media.position = id - POSITION,
         ENABLED if current == BRIGHTNESS_TAB => config.brightness.enabled = !config.brightness.enabled,
         LAYOUT..ACCENT if current == BRIGHTNESS_TAB => config.brightness.layout = id - LAYOUT,
         COLOR..FONT if current == BRIGHTNESS_TAB => {
@@ -833,12 +878,19 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
             return Ok(());
         }
         ENABLED..DETECT if (FIRST_LOCK_TAB..TIME_TAB).contains(&current) => {
-            let lock = &mut config.locks[current - FIRST_LOCK_TAB];
+            let index = current - FIRST_LOCK_TAB;
+            let lock = &mut config.locks[index];
             match id {
+                SAME_EFFECT => {
+                    config.same_effect = !config.same_effect;
+                    // The others take the effect of this key.
+                    config.set_effect(index, config.locks[index].effect);
+                }
+                EFFECT..LOCK_COLOR => config.set_effect(index, id - EFFECT),
                 ENABLED => lock.enabled = !lock.enabled,
-                LOCK_STYLE..LOCK_COLOR => lock.style = id - LOCK_STYLE,
+                LOCK_STYLE..SAME_EFFECT => lock.style = id - LOCK_STYLE,
                 _ => {
-                    let index = FIRST_LOCK_COLOR + (current - FIRST_LOCK_TAB) * 3 + id - LOCK_COLOR;
+                    let index = FIRST_LOCK_COLOR + index * 3 + id - LOCK_COLOR;
                     open_own_color(hwnd, config, index);
                     return Ok(());
                 }
@@ -867,6 +919,7 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
         ACCENT => config.accent = !config.accent,
         RESET_DISPLAY => config.display_ms = Config::default().display_ms,
         RESET_LIQUID => config.liquid_ms = Config::default().liquid_ms,
+        RESET_MEDIA => config.media_ms = Config::default().media_ms,
         INSTALL => {
             if let Some(version) = UI.with_borrow(Ui::latest) {
                 set_update(hwnd, Update::Installing(version));
@@ -930,10 +983,11 @@ fn click(hwnd: HWND, id: usize) -> Result<()> {
     if id != CANCEL {
         config.save()?;
         // The display shows itself with the new look.
-        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(current), LPARAM(0))? };
+        let shown = if id == RESET_MEDIA { MEDIA_TAB } else { current };
+        unsafe { PostMessageW(Some(OSD_WINDOW.get()), WM_CONFIG, WPARAM(shown), LPARAM(0))? };
     }
     let focus = UI.with_borrow(|ui| match ui.view {
-        View::Main | View::Brightness | View::Lock(_) | View::Time => id,
+        View::Main | View::Media | View::Brightness | View::Lock(_) | View::Time => id,
         View::Color(index, _) => match index.checked_sub(FIRST_LOCK_COLOR) {
             None => COLOR + index % COLOR_NAMES.len(),
             Some(index) => LOCK_COLOR + index % 3,
@@ -1148,6 +1202,7 @@ fn paint_controls(canvas: &Canvas, ui: &Ui, view: &View) {
         match id {
             DISPLAY => text(canvas, &ui.config.display_ms.to_string(), 14.0, WHITE, TRAILING, bounds(id)),
             LIQUID => text(canvas, &ui.config.liquid_ms.to_string(), 14.0, WHITE, TRAILING, bounds(id)),
+            MEDIA_TIME => text(canvas, &ui.config.media_ms.to_string(), 14.0, WHITE, TRAILING, bounds(id)),
             _ => paint_button(canvas, ui, id, ODS_FLAGS(0)),
         }
     }
@@ -1222,6 +1277,14 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             heading("Fonte", LEFT, 488.0);
             return;
         }
+        View::Media => {
+            heading("Posição na tela", LEFT, 374.0);
+            let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
+            note("Aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume.", 554.0);
+            note("Fica na tela pelo tempo escolhido em Tempo e enquanto o mouse estiver sobre ela.", 572.0);
+            note("Usa as cores e a fonte do Volume.", 590.0);
+            return;
+        }
         View::Brightness => {
             heading("Cores", LEFT, 380.0);
             let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
@@ -1230,24 +1293,27 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
             return;
         }
         View::Lock(index) => {
-            let preview = area(LEFT, 128.0, CONTENT, 120.0);
-            fill(canvas, preview, 12.0, rgb(CARD));
-            lock_samples(canvas, &ui.config, *index, area(LEFT + 16.0, 138.0, CONTENT - 32.0, 100.0));
-            if !ui.config.locks[*index].enabled {
-                fade(canvas, preview);
-            }
+            heading("Efeito ao pressionar", LEFT, 236.0);
             heading("Cores", LEFT, 380.0);
             if *index == locks::FN {
                 let note = |line, top| text(canvas, line, 12.0, GRAY, LEADING, area(LEFT, top, CONTENT, 18.0));
                 note("O Windows não informa o Fn Lock. Alguns teclados enviam um sinal que dá para detectar;", 556.0);
                 note("se nada acontecer ao pressionar, o seu trata a tecla internamente e não há como exibi-la.", 574.0);
+                return;
+            }
+            let preview = area(LEFT, 492.0, CONTENT, 120.0);
+            fill(canvas, preview, 12.0, rgb(CARD));
+            lock_samples(canvas, &ui.config, *index, area(LEFT + 16.0, 502.0, CONTENT - 32.0, 100.0));
+            if !ui.config.locks[*index].enabled {
+                fade(canvas, preview);
             }
             return;
         }
         View::Time => {
             let rows = [
                 (DISPLAY, "Tempo de exibição", "Quanto tempo o indicador fica na tela.", DISPLAY_MS),
-                (LIQUID, "Tempo do líquido", "Quanto o ícone da tecla leva para encher ou esvaziar.", LIQUID_MS),
+                (LIQUID, "Tempo do efeito", "Quanto dura o efeito no ícone da tecla.", LIQUID_MS),
+                (MEDIA_TIME, "Tempo da multimídia", "Quanto tempo a multimídia fica na tela.", MEDIA_MS),
             ];
             for (id, name, note, range) in rows {
                 let input = field(id);
@@ -1260,8 +1326,8 @@ fn paint_view(canvas: &Canvas, ui: &Ui, focus: usize) {
                 outline(canvas, input, 10.0, if focus == id { SELECTED } else { OFF });
                 text(canvas, "ms", 13.0, GRAY, TRAILING, area(input.left, input.top, 94.0, 40.0));
             }
-            let note = "Se o líquido demorar mais que o tempo de exibição, o indicador espera ele terminar.";
-            text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 240.0, CONTENT, 18.0));
+            let note = "Se o efeito demorar mais que o tempo de exibição, o indicador espera ele terminar.";
+            text(canvas, note, 12.0, GRAY, LEADING, area(LEFT, 328.0, CONTENT, 18.0));
             return;
         }
         View::Color(index, _) if tab(&ui.view) > 0 => {
@@ -1305,18 +1371,18 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     let has = |flag: ODS_FLAGS| state.0 & flag.0 != 0;
     let focused = has(ODS_FOCUS) && !has(ODS_NOFOCUSRECT);
     let on_card = matches!(
-        id, TAB..NATIVE | PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID
+        id, TAB..NATIVE | PREVIOUS_FACE | NEXT_FACE | NOT_NOW | UPDATE_NOW | CLOSE | RESET_DISPLAY | RESET_LIQUID | RESET_MEDIA
             | LINK | CHECK
     ) || id == MENU && ui.slide >= 1.0;
     fill(canvas, r, 0.0, rgb(if on_card { CARD } else { BACKGROUND }));
-    if ![ACCENT, SAME, INSTALL, CHECK].contains(&id) && id >= NATIVE {
+    if ![ACCENT, SAME, SAME_EFFECT, INSTALL, CHECK].contains(&id) && id >= NATIVE {
         fill(canvas, r, 12.0, if has(ODS_SELECTED) { PRESSED } else { rgb(CARD) });
     }
 
     // An option with a preview above its name.
     let option = |name, selected| {
         let color = if selected { WHITE } else { GRAY };
-        text(canvas, name, 13.0, color, CENTER, area(x, y + 84.0, width, 24.0));
+        text(canvas, name, 13.0, color, CENTER, area(x, y + height - 28.0, width, 24.0));
         if selected {
             outline(canvas, r, 12.0, SELECTED);
         }
@@ -1337,6 +1403,7 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
     // The others may still use the colors of the volume.
     let unused = if config.same_colors { LAYOUT..ACCENT } else { LAYOUT..FONT };
     let mut faded = match ui.view {
+        View::Media => !config.media.enabled && ((LAYOUT..ACCENT).contains(&id) || (POSITION..PAD).contains(&id)),
         View::Brightness => !config.brightness.enabled && (LAYOUT..FONT).contains(&id) && id != SAME,
         _ => config.native_volume && unused.contains(&id) && id != SAME,
     };
@@ -1356,14 +1423,41 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             let color = if selected { WHITE } else { GRAY };
             text(canvas, tab_name(id - TAB), 14.0, color, LEADING, area(x + 16.0, y, width - 16.0, height));
         }
+        ENABLED if tab(&ui.view) == MEDIA_TAB => switch("Mostrar a multimídia", config.media.enabled),
+        LAYOUT..ACCENT if tab(&ui.view) == MEDIA_TAB => {
+            let design = &DESIGNS[id - LAYOUT];
+            fit(canvas, design.width, design.height, area(x + 12.0, y + 10.0, width - 24.0, 72.0), || {
+                player::paint(canvas, design, config, &player::sample(), None, false)
+            });
+            option(design.name, id - LAYOUT == config.media.layout);
+        }
+        POSITION..PAD => {
+            let selected = id - POSITION == config.media.position;
+            text(canvas, POSITIONS[id - POSITION], 13.0, if selected { WHITE } else { GRAY }, CENTER, r);
+            if selected {
+                outline(canvas, r, 12.0, SELECTED);
+            }
+        }
         ENABLED if tab(&ui.view) == BRIGHTNESS_TAB => switch("Mostrar o brilho", config.brightness.enabled),
         ENABLED => switch(&*format!("Mostrar o {}", locks::NAMES[lock_index]), lock.enabled),
-        LOCK_STYLE..LOCK_COLOR => {
+        LOCK_STYLE..SAME_EFFECT => {
             let style = id - LOCK_STYLE;
             let sample = config::Lock { style, ..*lock };
-            lock_sample(canvas, lock_index, &sample, true, area(x + 12.0, y + 10.0, width - 24.0, 72.0));
+            lock_sample(canvas, lock_index, &sample, true, area(x + 12.0, y + 10.0, width - 24.0, height - 40.0));
             option(LOCK_STYLES[style].name, style == lock.style);
             faded = !lock.enabled;
+        }
+        SAME_EFFECT => small_switch("Mesmo efeito em todas as teclas", config.same_effect),
+        EFFECT..LOCK_COLOR => {
+            let effect = id - EFFECT;
+            let sample = config::Lock { effect, ..*lock };
+            // Halfway, where each one looks different. It needs room for what flies out of the key.
+            fit(canvas, 60.0, 60.0, area(x, y + 6.0, width, 58.0), || {
+                layout::paint_key(canvas, lock_index, &sample, 0.55, 12.0, 12.0, 36.0)
+            });
+            option(EFFECTS[effect], effect == lock.effect);
+            // Without an icon there is nothing to see.
+            faded = !lock.enabled || lock.style == 0;
         }
         LOCK_COLOR..DETECT => {
             color_card(LOCK_COLOR_NAMES[id - LOCK_COLOR], lock.colors[id - LOCK_COLOR]);
@@ -1429,10 +1523,11 @@ fn paint_button(canvas: &Canvas, ui: &Ui, id: usize, state: ODS_FLAGS) {
             fill(canvas, r, 8.0, if has(ODS_SELECTED) { mix_rgb(SELECTED, [0.0; 3], 0.2) } else { SELECTED });
             text(canvas, "Instalar", 12.0, rgb(BACKGROUND), CENTER, r);
         }
-        RESET_DISPLAY | RESET_LIQUID => {
+        RESET_DISPLAY | RESET_LIQUID | RESET_MEDIA => {
             let default = Config::default();
             let changed = match id {
                 RESET_DISPLAY => config.display_ms != default.display_ms,
+                RESET_MEDIA => config.media_ms != default.media_ms,
                 _ => config.liquid_ms != default.liquid_ms,
             };
             text(canvas, "↺", 20.0, if changed { WHITE } else { OFF }, CENTER, r);
@@ -1555,17 +1650,17 @@ fn command(hwnd: HWND, id: usize, code: u32) {
                 Ok(())
             }));
         }
-        (DISPLAY | LIQUID, EN_CHANGE) => return report(hwnd, edit_time(hwnd, id, false)),
-        (DISPLAY | LIQUID, EN_KILLFOCUS) => return report(hwnd, edit_time(hwnd, id, true)),
-        (HEX | SEARCH | DISPLAY | LIQUID, EN_SETFOCUS | EN_KILLFOCUS) => {
+        (DISPLAY | LIQUID | MEDIA_TIME, EN_CHANGE) => return report(hwnd, edit_time(hwnd, id, false)),
+        (DISPLAY | LIQUID | MEDIA_TIME, EN_KILLFOCUS) => return report(hwnd, edit_time(hwnd, id, true)),
+        (HEX | SEARCH | DISPLAY | LIQUID | MEDIA_TIME, EN_SETFOCUS | EN_KILLFOCUS) => {
             unsafe { _ = InvalidateRect(Some(hwnd), None, false) };
             return;
         }
-        (HEX | SEARCH | DISPLAY | LIQUID, _) => return,
+        (HEX | SEARCH | DISPLAY | LIQUID | MEDIA_TIME, _) => return,
         // Enter acts on the focused button, as Space does. Elsewhere in a picker, it applies.
         (1, _) => match unsafe { GetDlgCtrlID(GetFocus()) } as usize {
             PAD | HUE | HEX | SEARCH | LIST => APPLY,
-            field @ (DISPLAY | LIQUID) => return report(hwnd, edit_time(hwnd, field, true)),
+            field @ (DISPLAY | LIQUID | MEDIA_TIME) => return report(hwnd, edit_time(hwnd, field, true)),
             focused => focused,
         },
         // Esc leaves the pop-up, the menu or the picker, and then the panel.
@@ -1742,7 +1837,7 @@ mod tests {
     #[test]
     fn colors_belong_to_their_tab() {
         let tab_of = |index| tab(&View::Color(index, Hsv::from_rgb(WHITE)));
-        assert_eq!([0, 3, 4, 7, 8, 10, 11, 19].map(tab_of), [0, 0, 1, 1, 2, 2, 3, 5]);
+        assert_eq!([0, 3, 4, 7, 8, 10, 11, 19].map(tab_of), [0, 0, 2, 2, 3, 3, 4, 6]);
         assert_eq!((color_name(3), color_name(4), color_name(11), color_name(19)), ("Texto", "Início do nível", "Ativo", "Texto"));
     }
 
@@ -1762,7 +1857,7 @@ mod tests {
     fn controls_fit_and_do_not_overlap() {
         let color = View::Color(0, Hsv::from_rgb(WHITE));
         let font = View::Font(FontPicker::new(&Config::default().font).unwrap());
-        for view in [View::Main, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, color, font] {
+        for view in [View::Main, View::Media, View::Brightness, View::Lock(0), View::Lock(locks::FN), View::Time, color, font] {
             let all: Vec<_> = (MENU..=APPLY).filter(|&id| view.has(id)).map(bounds).collect();
             for (i, a) in all.iter().enumerate() {
                 assert!(a.left >= LEFT - 8.0 && a.right <= WIDTH - LEFT + 0.01 && a.bottom < HEIGHT);

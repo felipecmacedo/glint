@@ -5,9 +5,11 @@ mod canvas;
 mod config;
 mod layout;
 mod locks;
+mod media;
 mod osd;
 mod panel;
 mod picker;
+mod player;
 mod update;
 
 use osd::Osd;
@@ -35,6 +37,8 @@ const WM_BRIGHTNESS: u32 = WM_APP + 4;
 /// WPARAM: 0 or the answer to `update::check`. LPARAM: a newer version, as in `update::unpack`.
 const WM_UPDATE: u32 = WM_APP + 5;
 const WM_BRIGHTNESS_READY: u32 = WM_APP + 6;
+/// `media::track` changed.
+const WM_MEDIA: u32 = WM_APP + 7;
 const HIDE_TIMER: usize = 1;
 const FRAME_TIMER: usize = 2;
 const FRAME_MS: u32 = 10;
@@ -167,6 +171,7 @@ fn show_lock(hwnd: HWND, index: usize, replay: bool) -> Result<()> {
 /// Shows the display and starts the time until it hides.
 fn start(hwnd: HWND) {
     unsafe { SetTimer(Some(hwnd), HIDE_TIMER, OSD.with_borrow(Osd::display_ms), None) };
+    player::make_room();
     frame(hwnd);
 }
 
@@ -293,8 +298,12 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
             handle_key(VIRTUAL_KEY(wparam.0 as u16));
             // At 0% or 100% nothing changes, so no callback comes: show it here.
             _ = show_volume(hwnd);
+            player::volume_changed();
         }
-        WM_VOLUME => _ = show_volume(hwnd),
+        WM_VOLUME => {
+            _ = show_volume(hwnd);
+            player::volume_changed();
+        }
         WM_BRIGHTNESS => _ = show_brightness(hwnd, Some(wparam.0 as u32)),
         WM_BRIGHTNESS_READY => {
             BRIGHTNESS_READY.set(wparam.0 != 0);
@@ -316,9 +325,14 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         WM_CONFIG => {
             OSD.with_borrow_mut(Osd::reload_config);
             listen(hwnd);
+            player::configure(OSD.with_borrow(|osd| osd.config));
             let in_use = || OSD.with_borrow(|osd| osd.config.locks.iter().position(|lock| lock.enabled));
             _ = match wparam.0 {
                 panel::VOLUME_TAB => show_volume(hwnd),
+                panel::MEDIA_TAB => {
+                    player::preview();
+                    Ok(())
+                }
                 panel::BRIGHTNESS_TAB => show_brightness(hwnd, None),
                 tab @ panel::FIRST_LOCK_TAB..panel::TIME_TAB => show_lock(hwnd, tab - panel::FIRST_LOCK_TAB, true),
                 // The times: a lock key in use shows both of them.
@@ -381,6 +395,7 @@ fn main() -> Result<()> {
         devices.RegisterEndpointNotificationCallback(&watcher)?;
 
         listen(hwnd);
+        player::create(instance, OSD.with_borrow(|osd| osd.config))?;
         tray(hwnd, NIM_ADD);
         update::look(hwnd, true);
         // The installer asks for it after an update.
@@ -394,6 +409,7 @@ fn main() -> Result<()> {
         }
         // Direct2D crashes if it is released as late as the thread locals are.
         OSD.with_borrow_mut(Osd::release);
+        player::release();
         ENDPOINT.set(None);
         devices.UnregisterEndpointNotificationCallback(&watcher)
     }

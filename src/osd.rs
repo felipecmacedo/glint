@@ -16,9 +16,9 @@ use windows::{
 };
 
 // Sizes in 96-dpi pixels. PAD leaves room for the shadow around the layout.
-const PAD: f32 = 28.0;
-const MARGIN: f32 = 36.0;
-const SLIDE: f32 = 10.0;
+pub const PAD: f32 = 28.0;
+pub const MARGIN: f32 = 36.0;
+pub const SLIDE: f32 = 10.0;
 
 /// What is on screen.
 #[derive(Clone, Copy, PartialEq)]
@@ -134,33 +134,33 @@ impl Osd {
             self.canvas = None;
         }
         self.shown = shown;
-        unsafe {
-            let mut cursor = POINT::default();
-            _ = GetCursorPos(&mut cursor);
-            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            let (mut dpi, mut dpi_y) = (96, 96);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
-            if self.dpi != dpi {
-                self.dpi = dpi;
-                self.canvas = None;
-            }
-            let (width, height, at_side) = self.shape();
-            let (area, px) = (info.rcWork, |v: f32| (v * dpi as f32 / 96.0) as i32);
-            let (width, height) = (px(width + 2.0 * PAD), px(height + 2.0 * PAD));
-            self.position = if at_side {
-                POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
-            } else {
-                POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
-            };
+        let (area, dpi) = monitor()?;
+        if self.dpi != dpi {
+            self.dpi = dpi;
+            self.canvas = None;
         }
+        let (width, height, at_side) = self.shape();
+        let px = |v: f32| (v * dpi as f32 / 96.0) as i32;
+        let (width, height) = (px(width + 2.0 * PAD), px(height + 2.0 * PAD));
+        self.position = if at_side {
+            POINT { x: area.right - width - px(MARGIN - PAD), y: (area.top + area.bottom - height) / 2 }
+        } else {
+            POINT { x: (area.left + area.right - width) / 2, y: area.bottom - height - px(MARGIN - PAD) }
+        };
         if !self.moving {
             // Do not count the time spent still as animation time.
             self.last_frame = Instant::now();
         }
         self.visible = true;
         Ok(())
+    }
+
+    /// Where it is on screen, without its shadow, and whether that is at the side.
+    pub fn area(&self) -> Option<(RECT, bool)> {
+        let (width, height, at_side) = self.shape();
+        let px = |v: f32| (v * self.dpi as f32 / 96.0) as i32;
+        let (left, top) = (self.position.x + px(PAD), self.position.y + px(PAD));
+        self.visible.then(|| (RECT { left, top, right: left + px(width), bottom: top + px(height) }, at_side))
     }
 
     pub fn hide(&mut self) {
@@ -170,12 +170,7 @@ impl Osd {
 
     /// Advances and draws one frame. Returns whether another one is needed.
     pub fn frame(&mut self, hwnd: HWND) -> bool {
-        let elapsed = if animations_enabled() {
-            let now = Instant::now();
-            now.duration_since(std::mem::replace(&mut self.last_frame, now)).as_secs_f32()
-        } else {
-            f32::INFINITY
-        };
+        let elapsed = elapsed(&mut self.last_frame);
         let on = matches!(self.shown, Shown::Lock(_, true));
         let light_time = self.light_ms().max(1) as f32 / 1000.0;
         let moving = [
@@ -224,20 +219,49 @@ impl Osd {
         let slide = ((1.0 - self.alpha) * SLIDE * self.dpi as f32 / 96.0) as i32;
         let mut position = self.position;
         *(if at_side { &mut position.x } else { &mut position.y }) += slide;
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: (self.alpha * 255.0) as u8,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-            ..Default::default()
-        };
-        unsafe {
-            // Other topmost windows may have covered it since the last time.
-            SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
-            UpdateLayeredWindow(
-                hwnd, None, Some(&position), Some(&canvas.size), Some(canvas.dc),
-                Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA,
-            )
-        }
+        present(hwnd, canvas, position, self.alpha)
+    }
+}
+
+/// Puts what is on the canvas on screen.
+pub fn present(hwnd: HWND, canvas: &Canvas, position: POINT, alpha: f32) -> Result<()> {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: (alpha * 255.0) as u8,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    unsafe {
+        // Other topmost windows may have covered it since the last time.
+        SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+        UpdateLayeredWindow(
+            hwnd, None, Some(&position), Some(&canvas.size), Some(canvas.dc),
+            Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA,
+        )
+    }
+}
+
+/// The free area and the scale of the monitor that has the cursor.
+pub fn monitor() -> Result<(RECT, u32)> {
+    unsafe {
+        let mut cursor = POINT::default();
+        _ = GetCursorPos(&mut cursor);
+        let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(monitor, &mut info).ok()?;
+        let (mut dpi, mut dpi_y) = (96, 96);
+        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
+        Ok((info.rcWork, dpi))
+    }
+}
+
+/// The seconds since the last frame, or infinity to skip the animation.
+pub fn elapsed(last_frame: &mut Instant) -> f32 {
+    if animations_enabled() {
+        let now = Instant::now();
+        now.duration_since(std::mem::replace(last_frame, now)).as_secs_f32()
+    } else {
+        f32::INFINITY
     }
 }
 
@@ -253,7 +277,7 @@ fn animations_enabled() -> bool {
 }
 
 /// Moves `value` toward `target`. Returns whether it is still on its way.
-fn ease(value: &mut f32, target: f32, elapsed: f32) -> bool {
+pub fn ease(value: &mut f32, target: f32, elapsed: f32) -> bool {
     *value += (target - *value) * (1.0 - (-elapsed / 0.06).exp());
     if (target - *value).abs() < 0.004 {
         *value = target;

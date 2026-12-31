@@ -1,6 +1,6 @@
 //! User settings, kept in the registry, and starting with Windows.
 
-use crate::{canvas::*, layout::{BRIGHTNESS_LAYOUTS, LAYOUTS, LOCK_STYLES}};
+use crate::{canvas::*, layout::{BRIGHTNESS_LAYOUTS, EFFECTS, LAYOUTS, LOCK_STYLES}, player::{DESIGNS, POSITIONS}};
 use std::ops::RangeInclusive;
 use windows::{
     Win32::{Foundation::*, Graphics::Gdi::LOGFONTW, System::Registry::*},
@@ -20,6 +20,8 @@ pub struct Lock {
     pub enabled: bool,
     /// Index in `LOCK_STYLES`.
     pub style: usize,
+    /// Index in `EFFECTS`.
+    pub effect: usize,
     /// On, background and text.
     pub colors: [COLORREF; 3],
 }
@@ -34,25 +36,41 @@ pub struct Brightness {
     pub colors: [COLORREF; 4],
 }
 
+/// The display of what is playing. It takes the colors of the volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Media {
+    pub enabled: bool,
+    /// Index in `DESIGNS`.
+    pub layout: usize,
+    /// Index in `POSITIONS`.
+    pub position: usize,
+}
+
 const LOCK_VALUES: [PCWSTR; 4] = [w!("CapsLock"), w!("NumLock"), w!("ScrollLock"), w!("FnLock")];
 const FN_ON: PCWSTR = w!("FnOn");
 
 /// The times that the user can choose, in milliseconds.
 pub const DISPLAY_MS: RangeInclusive<u32> = 200..=10000;
 pub const LIQUID_MS: RangeInclusive<u32> = 0..=10000;
+pub const MEDIA_MS: RangeInclusive<u32> = 500..=30000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     /// How long the display stays on screen.
     pub display_ms: u32,
-    /// How long the icon of a lock key takes to fill or to empty.
+    /// How long the icon of a lock key takes to fill or to empty, with any effect.
     pub liquid_ms: u32,
+    /// How long the display of what is playing stays on screen.
+    pub media_ms: u32,
     /// Leaves the volume to the display of Windows.
     pub native_volume: bool,
+    pub media: Media,
     pub brightness: Brightness,
     pub locks: [Lock; 4],
     /// Whether the brightness and the lock keys take the colors of the volume instead of their own.
     pub same_colors: bool,
+    /// Whether the lock keys always change their effect together.
+    pub same_effect: bool,
     /// What the keyboard sends for Fn Lock, or 0 if unknown. See `locks::unknown_key`.
     pub fn_key: u32,
     pub layout: usize,
@@ -70,11 +88,12 @@ impl Default for Config {
             *to = from;
         }
         let colors = [0xC7E8FF, 0x3D6BFF, 0x120F0E, 0xFFFFFF].map(COLORREF);
-        let lock = Lock { enabled: true, style: 2, colors: [colors[1], colors[2], colors[3]] };
+        let lock = Lock { enabled: true, style: 2, effect: 0, colors: [colors[1], colors[2], colors[3]] };
         // Fn Lock starts to work once its key is known.
         let locks = [lock, lock, lock, Lock { enabled: false, ..lock }];
         Config {
-            display_ms: 1500, liquid_ms: 800, native_volume: false,
+            display_ms: 1500, liquid_ms: 800, media_ms: 4000, native_volume: false, same_effect: false,
+            media: Media { enabled: true, layout: 0, position: 2 },
             brightness: Brightness { enabled: true, layout: 0, colors }, locks, same_colors: false, fn_key: 0, layout: 0,
             accent: false, colors, font,
         }
@@ -107,6 +126,14 @@ impl Config {
 
     pub fn shown_brightness(&self) -> [COLORREF; 4] {
         if self.same_colors { self.shown_colors() } else { self.brightness.colors }
+    }
+
+    /// Chooses the effect of a lock key, and of the others too with `same_effect`.
+    pub fn set_effect(&mut self, index: usize, effect: usize) {
+        self.locks[index].effect = effect;
+        if self.same_effect {
+            self.locks.iter_mut().for_each(|lock| lock.effect = effect);
+        }
     }
 
     /// Ends `same_colors`, with each color as it is on screen.
@@ -150,10 +177,17 @@ impl Config {
         for (time, name, range) in [
             (&mut config.display_ms, w!("DisplayMs"), DISPLAY_MS),
             (&mut config.liquid_ms, w!("LiquidMs"), LIQUID_MS),
+            (&mut config.media_ms, w!("MediaMs"), MEDIA_MS),
         ] {
             *time = read(key, name, RRF_RT_REG_DWORD).filter(|ms| range.contains(ms)).unwrap_or(*time);
         }
         config.fn_key = read(key, w!("FnKey"), RRF_RT_REG_DWORD).unwrap_or(0);
+        if let Some([enabled, layout, position]) = read::<[u32; 3]>(key, w!("Media"), RRF_RT_REG_BINARY)
+            && (layout as usize) < DESIGNS.len()
+            && (position as usize) < POSITIONS.len()
+        {
+            config.media = Media { enabled: enabled == 1, layout: layout as usize, position: position as usize };
+        }
         if let Some([enabled, layout, colors @ ..]) = read::<[u32; 6]>(key, w!("Brightness"), RRF_RT_REG_BINARY)
             && (layout as usize) < BRIGHTNESS_LAYOUTS.len()
         {
@@ -165,7 +199,16 @@ impl Config {
                 && (style as usize) < LOCK_STYLES.len()
             {
                 let colors = colors.map(|c| COLORREF(c & 0xFFFFFF));
-                *lock = Lock { enabled: enabled == 1, style: style as usize, colors };
+                *lock = Lock { enabled: enabled == 1, style: style as usize, colors, ..*lock };
+            }
+        }
+        config.same_effect = read::<u32>(key, w!("SameEffect"), RRF_RT_REG_DWORD) == Some(1);
+        // Apart from the keys, so that the settings of older versions still count.
+        if let Some(effects) = read::<[u32; 4]>(key, w!("LockEffects"), RRF_RT_REG_BINARY)
+            && effects.iter().all(|&effect| (effect as usize) < EFFECTS.len())
+        {
+            for (lock, effect) in config.locks.iter_mut().zip(effects) {
+                lock.effect = effect as usize;
             }
         }
         config
@@ -181,6 +224,11 @@ impl Config {
         write(key, w!("FnKey"), REG_DWORD, &self.fn_key)?;
         write(key, w!("DisplayMs"), REG_DWORD, &self.display_ms)?;
         write(key, w!("LiquidMs"), REG_DWORD, &self.liquid_ms)?;
+        write(key, w!("MediaMs"), REG_DWORD, &self.media_ms)?;
+        write(key, w!("SameEffect"), REG_DWORD, &(self.same_effect as u32))?;
+        write(key, w!("LockEffects"), REG_BINARY, &self.locks.map(|lock| lock.effect as u32))?;
+        let Media { enabled, layout, position } = self.media;
+        write(key, w!("Media"), REG_BINARY, &[enabled as u32, layout as u32, position as u32])?;
         let Brightness { enabled, layout, colors } = self.brightness;
         let [start, end, background, text] = colors.map(|c| c.0);
         let brightness = [enabled as u32, layout as u32, start, end, background, text];
@@ -286,11 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn effects_change_together_only_when_asked() {
+        let mut config = Config::default();
+        config.set_effect(1, 3);
+        assert_eq!(config.locks.map(|lock| lock.effect), [0, 3, 0, 0]);
+        config.same_effect = true;
+        config.set_effect(2, 5);
+        assert_eq!(config.locks.map(|lock| lock.effect), [5; 4]);
+    }
+
+    #[test]
     fn config_round_trips_and_rejects_bad_values() {
         let key = w!("Software\\GlintTest");
         let mut config = Config { layout: 3, accent: true, native_volume: true, same_colors: true, fn_key: 7, display_ms: 3000, liquid_ms: 0, ..Default::default() };
-        config.locks[1] = Lock { enabled: false, style: 1, colors: [5, 6, 7].map(COLORREF) };
+        config.locks[1] = Lock { enabled: false, style: 1, effect: 5, colors: [5, 6, 7].map(COLORREF) };
+        (config.media_ms, config.same_effect) = (9000, true);
         config.brightness = Brightness { enabled: false, layout: 5, colors: [8, 9, 10, 11].map(COLORREF) };
+        config.media = Media { enabled: false, layout: 5, position: 8 };
         assert_eq!((*config.color(4 + 4 + 3 + 2), *config.color(4 + 1)), (COLORREF(7), COLORREF(9)));
         config.colors[1] = COLORREF(0x123456);
         config.save_to(key).unwrap();
@@ -301,9 +361,12 @@ mod tests {
         write(key, w!("DisplayMs"), REG_DWORD, &50u32).unwrap();
         write(key, w!("Brightness"), REG_BINARY, &[1u32, 6, 0, 0, 0, 0]).unwrap();
         write(key, w!("NumLock"), REG_BINARY, &[1u32, 99, 0, 0, 0]).unwrap();
+        write(key, w!("Media"), REG_BINARY, &[0u32, 1, 9]).unwrap();
+        write(key, w!("LockEffects"), REG_BINARY, &[0u32, 6, 0, 0]).unwrap();
         let loaded = Config::load_from(key);
         assert_eq!(loaded.locks[1], Config::default().locks[1]);
         assert_eq!(loaded.brightness, Config::default().brightness);
+        assert_eq!(loaded.media, Config::default().media);
         assert_eq!((loaded.display_ms, loaded.liquid_ms), (1500, 0));
         assert_eq!((loaded.layout, loaded.font), (0, Config::default().font));
         unsafe { _ = RegDeleteKeyW(HKEY_CURRENT_USER, key) };

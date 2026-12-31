@@ -34,6 +34,31 @@ pub fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     std::array::from_fn(|i| mix(a[i], b[i], t))
 }
 
+/// A square picture, with smaller copies so that it looks good at any size.
+pub struct Image(Vec<(usize, Vec<u8>)>);
+
+impl Image {
+    /// `pixels` has 4 bytes for each pixel: blue, green, red and alpha, premultiplied.
+    pub fn new(side: usize, pixels: Vec<u8>) -> Self {
+        let mut copies = vec![(side, pixels)];
+        while let Some((side, pixels)) = copies.last()
+            && *side >= 64
+        {
+            let half = side / 2;
+            let byte = |x: usize, y: usize, c: usize| pixels[(y * side + x) * 4 + c] as u16;
+            let mut smaller = Vec::with_capacity(half * half * 4);
+            for (y, x) in (0..half).flat_map(|y| (0..half).map(move |x| (2 * y, 2 * x))) {
+                for c in 0..4 {
+                    let sum = byte(x, y, c) + byte(x + 1, y, c) + byte(x, y + 1, c) + byte(x + 1, y + 1, c);
+                    smaller.push((sum / 4) as u8);
+                }
+            }
+            copies.push((half, smaller));
+        }
+        Image(copies)
+    }
+}
+
 pub struct Font {
     family: HSTRING,
     pub weight: DWRITE_FONT_WEIGHT,
@@ -191,6 +216,42 @@ impl Canvas {
         Ok(())
     }
 
+    /// Fills a rounded rectangle with the middle of a picture.
+    pub fn image(&self, image: &Image, rect: D2D_RECT_F, radius: f32) -> Result<()> {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let shown = width.max(height);
+        unsafe {
+            let mut dpi = [0.0; 2];
+            let [x, y] = &mut dpi;
+            self.target.GetDpi(x, y);
+            let needed = (shown * dpi[0] / 96.0) as usize;
+            let (side, pixels) = image.0.iter().rev().find(|(side, _)| *side >= needed).unwrap_or(&image.0[0]);
+            let size = D2D_SIZE_U { width: *side as u32, height: *side as u32 };
+            let format = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bitmap = self.target.CreateBitmap(size, Some(pixels.as_ptr() as _), size.width * 4, &format)?;
+            let scale = shown / *side as f32;
+            let place = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 {
+                    m11: scale, m22: scale,
+                    m31: rect.left + (width - shown) / 2.0, m32: rect.top + (height - shown) / 2.0,
+                    ..Default::default()
+                },
+            };
+            let brush = self.target.CreateBitmapBrush(&bitmap, None, Some(&place))?;
+            brush.SetInterpolationMode(D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            self.target.FillRoundedRectangle(&rounded(rect.left, rect.top, width, height, radius), &brush);
+        }
+        Ok(())
+    }
+
     pub fn line(&self, from: Vector2, to: Vector2, width: f32) {
         unsafe { self.target.DrawLine(from, to, &self.brush, width, None) };
     }
@@ -201,27 +262,31 @@ impl Canvas {
         unsafe { self.target.DrawRoundedRectangle(&shape, &self.brush, line, None) };
     }
 
-    fn geometry(&self, outline: &[Vector2]) -> Result<ID2D1PathGeometry> {
+    fn geometry(&self, outlines: &[Vec<Vector2>]) -> Result<ID2D1PathGeometry> {
         unsafe {
             let geometry = self.target.GetFactory()?.CreatePathGeometry()?;
             let sink = geometry.Open()?;
-            sink.BeginFigure(outline[0], D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLines(&outline[1..]);
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            // Parts that overlap stay filled.
+            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
+            for outline in outlines {
+                sink.BeginFigure(outline[0], D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLines(&outline[1..]);
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
             sink.Close()?;
             Ok(geometry)
         }
     }
 
     pub fn polygon(&self, outline: &[Vector2]) -> Result<()> {
-        let geometry = self.geometry(outline)?;
+        let geometry = self.geometry(&[outline.to_vec()])?;
         unsafe { self.target.FillGeometry(&geometry, &self.brush, None) };
         Ok(())
     }
 
-    /// Shows what `paint` draws only inside a polygon.
-    pub fn within(&self, outline: &[Vector2], paint: impl FnOnce()) -> Result<()> {
-        let geometry = self.geometry(outline)?;
+    /// Shows what `paint` draws only inside some polygons.
+    pub fn within(&self, outlines: &[Vec<Vector2>], paint: impl FnOnce()) -> Result<()> {
+        let geometry = self.geometry(outlines)?;
         unsafe {
             let mut layer = D2D1_LAYER_PARAMETERS {
                 contentBounds: area(-1e6, -1e6, 2e6, 2e6),
@@ -241,6 +306,19 @@ impl Canvas {
 
     /// One line of text, centered vertically in `rect`.
     pub fn text(&self, text: &str, font: &Font, size: f32, align: DWRITE_TEXT_ALIGNMENT, rect: D2D_RECT_F) -> Result<()> {
+        self.write_text(text, font, size, align, rect, false)
+    }
+
+    /// The same, but text that does not fit ends in "…".
+    pub fn short_text(
+        &self, text: &str, font: &Font, size: f32, align: DWRITE_TEXT_ALIGNMENT, rect: D2D_RECT_F,
+    ) -> Result<()> {
+        self.write_text(text, font, size, align, rect, true)
+    }
+
+    fn write_text(
+        &self, text: &str, font: &Font, size: f32, align: DWRITE_TEXT_ALIGNMENT, rect: D2D_RECT_F, trim: bool,
+    ) -> Result<()> {
         unsafe {
             let format = self.write.CreateTextFormat(
                 &font.family, None, font.weight, font.style, font.stretch, size, w!(""),
@@ -248,6 +326,11 @@ impl Canvas {
             format.SetTextAlignment(align)?;
             format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if trim {
+                let trimming =
+                    DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+                format.SetTrimming(&trimming, &self.write.CreateEllipsisTrimmingSign(&format)?)?;
+            }
             let text: Vec<u16> = text.encode_utf16().collect();
             self.target.DrawText(
                 &text, &format, &rect, &self.brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL,
@@ -264,4 +347,18 @@ pub fn area(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
 fn rounded(left: f32, top: f32, width: f32, height: f32, radius: f32) -> D2D1_ROUNDED_RECT {
     let radius = radius.min(width / 2.0).min(height / 2.0);
     D2D1_ROUNDED_RECT { rect: area(left, top, width, height), radiusX: radius, radiusY: radius }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Image;
+
+    #[test]
+    fn smaller_copies_average_the_picture() {
+        let side = 101;
+        let pixels = (0..side * side).flat_map(|i| [(i % side % 2 * 200) as u8, 10, 20, 255]).collect();
+        let sizes: Vec<_> = Image::new(side, pixels).0.iter().map(|(side, p)| (*side, p.len(), p[..4].to_vec())).collect();
+        assert_eq!(sizes[0], (101, 101 * 101 * 4, vec![0, 10, 20, 255]));
+        assert_eq!(sizes[1..], [(50, 50 * 50 * 4, vec![100, 10, 20, 255])]);
+    }
 }

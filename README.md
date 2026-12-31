@@ -1,6 +1,6 @@
 # Glint
 
-Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema, mostra o brilho da tela em notebooks e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
+Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele substitui o indicador padrão do sistema, mostra o brilho da tela em notebooks e a mídia que está tocando, com botões de controle, e também avisa quando Caps Lock, Num Lock, Scroll Lock e Fn Lock são ativados ou desativados.
 
 ![Painel de configurações do Glint](docs/painel.png)
 
@@ -8,10 +8,11 @@ Um indicador de volume leve e minimalista para Windows, escrito em Rust. Ele sub
 
 - **Seis layouts de volume:** Traços, Linha, Blocos, Anel, Número e Vertical.
 - **Seis layouts de brilho para notebooks:** Raios, Linha, Blocos, Cápsula, Sol e Vertical.
+- **Seis layouts de multimídia:** Compacto, Cartão, Capa, Vertical, Cápsula e Faixa, em nove posições da tela. Mostram a capa, o título e o artista, com botões de anterior, pausar e próximo.
 - **Cores e fonte personalizáveis**, com a opção de seguir a cor de destaque do Windows.
 - **Indicadores de teclas:** cada tecla pode ser ligada ou desligada e tem seu próprio estilo e suas próprias cores. Também dá para usar as mesmas cores em tudo.
-- **Efeito de líquido:** o ícone da tecla enche ao ativar e esvazia ao desativar.
-- **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela e quanto o líquido leva para encher ou esvaziar. Cada um tem um botão para voltar ao padrão.
+- **Seis efeitos nas teclas:** Líquido, Onda, Giro, Pixels, Salto e Faíscas. Cada tecla pode ter o seu, ou todas usam o mesmo.
+- **Tempos ajustáveis em milissegundos:** quanto o indicador fica na tela, quanto dura o efeito das teclas e quanto a multimídia fica na tela. Cada um tem um botão para voltar ao padrão.
 - **Volume do Windows, se preferir:** você pode manter o indicador original e usar só os das teclas.
 - **Atualizações pelo próprio painel:** o Glint avisa quando há uma versão nova.
 - **Início automático com o Windows.**
@@ -36,6 +37,12 @@ O programa fica na bandeja do sistema, perto do relógio:
 - **Clique direito:** mostra o menu com **Configurações** e **Sair**.
 
 As mudanças são salvas na hora, e o indicador aparece na tela para você ver o resultado. Nos seletores de cor e de fonte, confirme em **Aplicar**.
+
+### Sobre a multimídia
+
+O cartão funciona com programas que informam ao Windows o que estão tocando, como o Spotify, players de música e o YouTube no navegador. Ele aparece quando a mídia começa, pausa ou muda, e sempre que você mexe no volume, mesmo com a mídia pausada. Fica na tela pelo tempo escolhido em **Tempo** (4 segundos, no padrão) e enquanto o mouse estiver sobre ele.
+
+Os botões de anterior e próximo ficam apagados quando o programa não os oferece, como em um vídeo do YouTube fora de uma playlist. Para não mostrar o cartão, desative **Mostrar a multimídia** no painel.
 
 ### Sobre o brilho
 

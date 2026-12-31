@@ -61,7 +61,7 @@ pub fn paint(canvas: &Canvas, layout: &Layout, colors: [COLORREF; 4], state: Sta
     (layout.paint)(&Scene { canvas, state, start, end, background, text, gray: mix_rgb(background, text, 0.55) });
 }
 
-fn card(canvas: &Canvas, width: f32, height: f32, radius: f32, background: Rgb, text: Rgb, shadow: bool) {
+pub fn card(canvas: &Canvas, width: f32, height: f32, radius: f32, background: Rgb, text: Rgb, shadow: bool) {
     let radius = radius.min(width).min(height);
     if shadow {
         canvas.color([0.0; 3], 0.022);
@@ -88,6 +88,105 @@ pub const LOCK_STYLES: [LockStyle; 3] = [
     LockStyle { name: "Nome e indicador", width: 256.0, height: 60.0 },
 ];
 
+/// How the icon of a lock key goes from off to on, and back.
+pub const EFFECTS: [&str; 6] = ["Líquido", "Onda", "Giro", "Pixels", "Salto", "Faíscas"];
+const LIQUID: usize = 0;
+const WAVE: usize = 1;
+const TURN: usize = 2;
+const PIXELS: usize = 3;
+const JUMP: usize = 4;
+const SPARKS: usize = 5;
+
+/// Draws the icon of a lock key: a square with its top left corner at `x` and `y`.
+pub fn paint_key(canvas: &Canvas, index: usize, lock: &Lock, light: f32, x: f32, y: f32, size: f32) {
+    let [on, background, text]: [Rgb; 3] = lock.colors.map(|c: COLORREF| rgb(c));
+    let gray = mix_rgb(background, text, 0.55);
+    let (center_x, center_y) = (x + size / 2.0, y + size / 2.0);
+    let smooth = light * light * (3.0 - 2.0 * light);
+    let middle = (PI * light).sin();
+    let scale = if lock.effect == JUMP { 1.0 - 0.3 * middle } else { 1.0 };
+    let (x, y, size) = (center_x - size * scale / 2.0, center_y - size * scale / 2.0, size * scale);
+    let symbol = |color| {
+        let text = ["A", "1", "↕", "Fn"][index];
+        canvas.color(color, 1.0);
+        _ = canvas.text(text, &canvas.font, 19.0 * scale, DWRITE_TEXT_ALIGNMENT_CENTER, area(x, y, size, size));
+    };
+    let fill = |opacity| {
+        canvas.color(on, opacity);
+        canvas.fill(x, y, size, size, 10.0 * scale);
+    };
+    // The full key, but only inside these parts, and a pale one inside others.
+    let reveal = |pale: &[Vec<Vector2>], parts: &[Vec<Vector2>]| {
+        _ = canvas.within(pale, || fill(0.4));
+        _ = canvas.within(parts, || {
+            fill(1.0);
+            symbol(background);
+        });
+    };
+    // Part of a turn around the center, from the top.
+    let pie = |radius: f32, turn: f32| -> Vec<Vector2> {
+        let around = (0..=48).map(|i| {
+            let (sin, cos) = (TAU * turn * i as f32 / 48.0).sin_cos();
+            Vector2 { x: center_x + radius * sin, y: center_y - radius * cos }
+        });
+        around.chain((turn < 1.0).then_some(Vector2 { x: center_x, y: center_y })).collect()
+    };
+    canvas.color(mix_rgb(gray, on, light), 1.0);
+    canvas.stroke(x, y, size, size, 10.0 * scale, 1.5);
+    symbol(gray);
+    if light >= 1.0 {
+        fill(1.0);
+        symbol(background);
+    } else if light > 0.0 {
+        match lock.effect {
+            LIQUID => reveal(&[liquid(x, y, size, light, PI)], &[liquid(x, y, size, light, 0.0)]),
+            WAVE => {
+                // Reaches the corners at the end.
+                let radius = size * 0.71 * smooth;
+                reveal(&[pie(radius + size * 0.16 * middle, 1.0)], &[pie(radius, 1.0)]);
+            }
+            TURN => reveal(&[pie(size, (smooth + 0.1 * middle).min(1.0))], &[pie(size, smooth)]),
+            PIXELS => reveal(&pixels(x, y, size, (light * 1.15).min(1.0)), &pixels(x, y, size, light)),
+            _ => {
+                fill(smooth);
+                symbol(mix_rgb(gray, background, smooth));
+            }
+        }
+        if lock.effect == SPARKS {
+            for i in 0..12 {
+                let far = if i % 2 == 0 { 0.82 } else { 0.7 };
+                let (sin, cos) = (TAU * i as f32 / 12.0).sin_cos();
+                let (distance, dot) = (size * mix(0.4, far, smooth), size * 0.1 * middle);
+                canvas.color(on, middle);
+                let (x, y) = (center_x + sin * distance, center_y - cos * distance);
+                canvas.fill(x - dot / 2.0, y - dot / 2.0, dot, dot, ROUND);
+            }
+        }
+    }
+}
+
+fn rectangle(left: f32, top: f32, right: f32, bottom: f32) -> Vec<Vector2> {
+    [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x, y)| Vector2 { x, y }).to_vec()
+}
+
+/// The tiles of a square that are visible at `light`. Each one grows from its center.
+fn pixels(x: f32, y: f32, size: f32, light: f32) -> Vec<Vec<Vector2>> {
+    /// When each tile comes, without a visible pattern.
+    const ORDER: [u8; 25] =
+        [14, 3, 20, 9, 17, 6, 23, 0, 12, 2, 18, 10, 5, 21, 15, 1, 24, 13, 7, 19, 11, 4, 16, 22, 8];
+    // Several grow at the same time.
+    const TOGETHER: f32 = 5.0;
+    let tile = size / 5.0;
+    let grown = |i: usize| ((light * (24.0 + TOGETHER) - ORDER[i] as f32) / TOGETHER).clamp(0.0, 1.0);
+    let square = |i: usize| {
+        let (x, y) = (x + (i % 5) as f32 * tile + tile / 2.0, y + (i / 5) as f32 * tile + tile / 2.0);
+        // Slightly larger at the end, so that no lines remain between them.
+        let half = (tile / 2.0 + 0.2) * grown(i);
+        rectangle(x - half, y - half, x + half, y + half)
+    };
+    (0..25).filter(|&i| grown(i) > 0.0).map(square).collect()
+}
+
 /// Draws a lock key. `light` goes from 0 (off) to 1 (on) and may be halfway to what `active` says.
 pub fn paint_lock(canvas: &Canvas, index: usize, lock: &Lock, active: bool, light: f32, shadow: bool) {
     let LockStyle { width, height, .. } = LOCK_STYLES[lock.style];
@@ -97,28 +196,8 @@ pub fn paint_lock(canvas: &Canvas, index: usize, lock: &Lock, active: bool, ligh
 
     let mut left = 24.0;
     if lock.style != 0 {
-        // A keycap that fills with a liquid.
         let (x, y, size) = if lock.style == 1 { (16.0, 16.0, 40.0) } else { (14.0, 12.0, 36.0) };
-        let symbol = |color| {
-            let text = ["A", "1", "↕", "Fn"][index];
-            canvas.color(color, 1.0);
-            _ = canvas.text(text, &canvas.font, 19.0, DWRITE_TEXT_ALIGNMENT_CENTER, area(x, y, size, size));
-        };
-        canvas.color(mix_rgb(gray, on, light), 1.0);
-        canvas.stroke(x, y, size, size, 10.0, 1.5);
-        symbol(gray);
-        if light > 0.0 {
-            // A pale wave behind the main one.
-            _ = canvas.within(&liquid(x, y, size, light, PI), || {
-                canvas.color(on, 0.4);
-                canvas.fill(x, y, size, size, 10.0);
-            });
-            _ = canvas.within(&liquid(x, y, size, light, 0.0), || {
-                canvas.color(on, 1.0);
-                canvas.fill(x, y, size, size, 10.0);
-                symbol(background);
-            });
-        }
+        paint_key(canvas, index, lock, light, x, y, size);
         left = x + size + 14.0;
     }
     if lock.style != 1 {
@@ -187,9 +266,8 @@ impl Scene<'_> {
     fn flood(&self, layout: &Layout, vertical: bool, paint: impl Fn(Rgb)) {
         let (width, height, level) = (layout.width, layout.height, self.state.level);
         let (right, top) = if vertical { (width, height * (1.0 - level)) } else { (width * level, 0.0) };
-        let part = [(0.0, top), (right, top), (right, height), (0.0, height)].map(|(x, y)| Vector2 { x, y });
         paint(self.text);
-        _ = self.canvas.within(&part, || {
+        _ = self.canvas.within(&[rectangle(0.0, top, right, height)], || {
             self.canvas.color(self.accent(level), 1.0);
             self.canvas.fill(0.0, 0.0, width, height, layout.radius);
             paint(self.background);
@@ -322,7 +400,14 @@ fn column(scene: &Scene) {
 
 #[cfg(test)]
 mod tests {
-    use super::{liquid, lit};
+    use super::{liquid, lit, pixels};
+
+    #[test]
+    fn pixels_come_one_by_one_until_they_cover_the_key() {
+        assert_eq!([0.0, 0.5, 1.0].map(|light| pixels(0.0, 0.0, 40.0, light).len()), [0, 15, 25]);
+        let area: f32 = pixels(0.0, 0.0, 40.0, 1.0).iter().map(|p| (p[1].x - p[0].x) * (p[2].y - p[1].y)).sum();
+        assert!(area >= 1600.0);
+    }
 
     #[test]
     fn liquid_is_flat_when_empty_or_full() {
